@@ -179,24 +179,12 @@ class Qwen3_5ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             )
 
 
-def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
-    configs = {
-        id(config): config
-        for config in (
-            getattr(model_config, "hf_config", None),
-            model_config.hf_text_config,
-        )
-        if config is not None
-    }
-    for config in configs.values():
-        rope_parameters = getattr(config, "rope_parameters", None)
-        if rope_parameters is not None:
-            rope_parameters.pop("mrope_section", None)
-            rope_parameters.pop("mrope_interleaved", None)
-
-
 class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConfig):
-    """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp."""
+    """Apply the Qwen3.5 hybrid-cache contract to Qwen4Exp.
+
+    M-RoPE is kept under `language_model_only` so the KV layout matches a
+    multimodal prefill.
+    """
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -223,9 +211,6 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             raise NotImplementedError(
                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
             )
-        multimodal_config = vllm_config.model_config.multimodal_config
-        if multimodal_config is not None and multimodal_config.language_model_only:
-            _strip_qwen4_exp_mrope(vllm_config.model_config)
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method not in {
             "mtp",
@@ -238,28 +223,9 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             )
 
 
-class Qwen4ExpForCausalLMConfig(Qwen4ExpForConditionalGenerationConfig):
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
-
-        _strip_qwen4_exp_mrope(vllm_config.model_config)
-
-
-class Qwen4ExpMTPConfig(Qwen4ExpForConditionalGenerationConfig):
-    """Preserve MRoPE for a VL target and use 1D RoPE for a text target."""
-
-    @staticmethod
-    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
-        Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(vllm_config)
-        if hasattr(vllm_config.model_config.hf_config, "vision_config"):
-            return
-        _strip_qwen4_exp_mrope(vllm_config.model_config)
-
-
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
-    "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
+    "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
-    "Qwen4ExpMTP": Qwen4ExpMTPConfig,
+    "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
 }
