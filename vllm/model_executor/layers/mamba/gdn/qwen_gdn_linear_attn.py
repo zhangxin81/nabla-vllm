@@ -99,9 +99,10 @@ MAX_FUSED_GDN_MTP_TOKENS = 9  # kMaxMtpTokens in fused_gdn_decode_kernel.cu
 # stream. On GB300, across Qwen3.5/3.8 shapes, quant formats and TP 1-8, the first
 # regression was at 272 tokens (27B BF16 TP8).
 _BA_PROJ_OVERLAP_MAX_TOKENS = 256
-# FlashInfer's chunk-parallel (CP) route has a fixed ~175 us cost per call.
-# Up to ~4k tokens the regular route is 1.4-5.7x faster per call.
-_FI_GDN_PREFILL_CP_MIN_TOKENS = 8192
+# FlashInfer's chunk-parallel (CP) route costs a near-constant ~165 us per call
+# on H100, while the regular route scales with the batch's longest prefill
+# segment: 3.3x faster at 256 tokens, 1.75x at 2048, 0.9x at 4096 (TP4).
+_FI_GDN_PREFILL_CP_MIN_QUERY_LEN = 3072
 FUSED_GDN_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
@@ -1660,10 +1661,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         initial_state = gather_initial_states(
             ssm_state, state_indices, has_initial_state
         )
-        # The total bounds every sequence's length, and it is known on the host.
+        # The regular route's cost follows the longest segment, and the batch's
+        # max query length is known on the host.
         use_cp: Literal["auto"] | bool = (
             "auto"
-            if attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            if attn_metadata.max_query_len >= _FI_GDN_PREFILL_CP_MIN_QUERY_LEN
             else False
         )
         plan = attn_metadata.flashinfer_checkpoint_plan
