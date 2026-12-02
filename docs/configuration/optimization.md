@@ -14,6 +14,11 @@ CuteDSL selection retains their head-dimension and CUDA-runtime requirements.
 Explicit implementations that cannot run on the device fall back to Triton/FLA.
 CPU, XPU, SYCL, HIP, and AITER inference implementations have been removed.
 
+Within the FlashInfer backend, a prefill batch whose longest query segment is
+under 3072 tokens takes FlashInfer's regular route; longer segments keep
+FlashInfer's own `auto` choice. On H100 TP4 the regular route is 3.3x faster
+per call at 256–1024 tokens and 1.75x at 2048, and slower from 4096 on.
+
 KV token pages and GDN state slots share a byte budget while retaining separate
 slot capacities. Prefix-checkpoint retention decides which token positions can
 be resumed; it does not set the physical page width. See
