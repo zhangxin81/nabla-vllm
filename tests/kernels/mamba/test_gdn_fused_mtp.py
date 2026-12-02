@@ -28,6 +28,7 @@ from tests.v1.attention.utils import (  # noqa: E402
     create_common_attn_metadata,
     create_vllm_config,
 )
+from tests.v1.kv_connector.unit.utils import scheduler_test_model  # noqa: E402
 from vllm.config import SpeculativeConfig, set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
@@ -83,7 +84,7 @@ class _TestGatedNorm:
 
 def _make_vllm_config():
     config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
+        model_name=scheduler_test_model().name,
         block_size=BLOCK_SIZE,
         hf_config_override={"linear_key_head_dim": K},
     )
