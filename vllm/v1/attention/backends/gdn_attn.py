@@ -103,7 +103,7 @@ class GDNAttentionMetadata:
     num_spec_decode_tokens: int
     num_actual_tokens: int
     # Longest query segment in the batch, from the host. Decodes contribute at
-    # most their draft count, so next to a prefill it is the longest chunk.
+    # most `1 + num_spec` tokens, so next to a prefill it is the longest chunk.
     max_query_len: int = 0
 
     checkpoint: MambaPrefillCheckpointMetadata | None = None
