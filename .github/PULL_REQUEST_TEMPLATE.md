@@ -28,7 +28,7 @@ variability, latency and regressions. Separate kernel, forward and serving resul
 
 - [ ] I used vLLM's `/pr-checklist` skill. (Mandatory for agents, optional for humans).
 - [ ] AI assistance was used during the creation of this PR.
-- [ ] A human maintainer owns this contribution and will review it before merging.
+- [ ] A human maintainer owns this contribution and decides when to merge.
 
 - [ ] **Design Fit:** Minimizes impact on core components, reuses existing functionality, and justifies added complexity.
 - [ ] **Testing and Validation:** Validates the change and ensures any added tests are meaningful and reliable, with CI coverage or documented CI resource constraints and validation performed outside CI.

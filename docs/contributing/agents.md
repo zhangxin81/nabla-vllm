@@ -18,10 +18,11 @@ For example, a CI task should identify the failing workflow and the expected
 executed checks. A kernel task should identify the target GPU, shape and dtype,
 the correctness test and the matched baseline measurement.
 
-Agents may implement authorized tasks and prepare draft PRs. A human maintainer
-reviews the changed lines and validation before merging. Include AI assistance,
-the duplicate-work search, source SHA, exact commands and results in the PR.
-Missing GPU validation stays visible; a skipped job is not a passing test.
+Agents may implement authorized tasks and open PRs with their evidence attached.
+The maintainer decides when to merge; act on a request to merge without further
+review rounds or CI waits. Include AI assistance, the duplicate-work search,
+source SHA, exact commands and results in the PR. Missing GPU validation stays
+visible in the PR; a skipped job is not a passing test.
 
 ## Start from shared instructions
 
@@ -85,8 +86,8 @@ and rejects drift in generated files. Actionlint checks all workflows, with
 path-scoped exceptions for three modern syntax diagnostics in generated files;
 the gh-aw compiler checks that syntax using its current schema.
 These jobs do not require upstream self-hosted runners
-or upstream CI labels. Both are suitable branch-rule checks once their first
-GitHub runs pass.
+or upstream CI labels. They report on every PR and push to `main`; they do not
+gate merging.
 
 Inherited upstream workflows remain scoped to upstream services. Lightweight
 checks do not build CUDA kernels or validate model output, P/D continuation or
@@ -95,11 +96,12 @@ than treating these checks as GPU CI.
 
 ## Configure GitHub review and access
 
-Repository rules request Copilot review for new PRs and new pushes. The repository
-uses Balanced review effort with custom instructions and MCP enabled. Actual
-review depends on the requester's Copilot eligibility and available credits.
-Human review and required checks control merging; agent approvals do not replace
-the maintainer's review.
+No repository rule requests automated review or blocks merging. `main` keeps
+only the deletion and non-fast-forward protections, so the maintainer merges a
+PR whenever they choose. Copilot review stays available on manual request; the
+repository uses Balanced review effort with custom instructions and MCP enabled,
+and actual review depends on the requester's Copilot eligibility and available
+credits.
 
 Copilot cloud access is controlled under the owner's **Copilot settings → Cloud
 agent → Repository access**. Claude and Codex partner agents depend on account
