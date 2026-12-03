@@ -582,12 +582,12 @@ def test_clearing_qsa_key_cache_releases_its_storage() -> None:
 
 @pytest.mark.parametrize(
     ("compress_ratio", "num_spec", "expected"),
-    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 12), (2, 3, 6)],
+    [(4, 0, 4), (4, 1, 8), (4, 3, 8), (4, 4, 8), (4, 5, 16), (2, 3, 8), (3, 2, 8)],
 )
 def test_qsa_ring_capacity_covers_one_speculative_step(
     compress_ratio: int, num_spec: int, expected: int
 ) -> None:
-    """Capacity spans the open group plus one speculative step, in whole groups."""
+    """The power-of-two ring covers the open group and every speculative row."""
     layer_config = _qsa_key_cache(
         block_size=48, compress_ratio=compress_ratio
     ).get_kv_cache_config(SimpleNamespace(num_speculative_tokens=num_spec))
@@ -595,9 +595,9 @@ def test_qsa_ring_capacity_covers_one_speculative_step(
 
 
 @requires_qsa_kernels
-def test_qsa_ring_capacity_divides_the_chosen_block_size(tmp_path, vllm_runner):
-    """Seven speculative tokens make the raw-key ring 12 rows, so the engine
-    must pick an attention block size that is a multiple of 12, not just 64."""
+def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
+    """Sixteen speculative tokens make the raw-key ring 32 rows, so hybrid
+    block sizing must override the requested 48 with a multiple of 32."""
     from transformers import Qwen4ExpConfig
 
     from vllm import SamplingParams
@@ -627,10 +627,13 @@ def test_qsa_ring_capacity_divides_the_chosen_block_size(tmp_path, vllm_runner):
         enforce_eager=True,
         max_model_len=128,
         max_num_seqs=2,
+        block_size=48,
         kv_cache_memory_bytes=128 * 1024**2,
-        speculative_config={"method": "ngram", "num_speculative_tokens": 7},
+        speculative_config={"method": "ngram", "num_speculative_tokens": 16},
     ) as runner:
-        assert runner.llm.llm_engine.vllm_config.cache_config.block_size % 12 == 0
+        cache_config = runner.llm.llm_engine.vllm_config.cache_config
+        effective_size = cache_config.effective_attention_block_size
+        assert effective_size is not None and effective_size % 32 == 0
         (result,) = runner.llm.generate(
             {"prompt_token_ids": [1, 2, 3, 4]},
             SamplingParams(
