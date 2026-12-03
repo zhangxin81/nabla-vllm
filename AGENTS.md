@@ -27,11 +27,13 @@ Do not open one-off PRs for tiny edits (single typo, isolated style change, one 
 
 ### Accountability
 
-- Agents may prepare changes and draft PRs for an authorized task. A named human
+- Agents may prepare changes and open PRs for an authorized task. A named human
   maintainer owns the contribution and the merge decision.
-- Before merging, the human maintainer reviews every changed line and confirms
-  the relevant test results. Agents do not approve their own changes or bypass
-  branch rules.
+- Open PRs as ready for review with their evidence attached. The maintainer
+  decides when to merge; when the maintainer says merge, merge without further
+  review rounds, Draft state or CI waits. Record untested items and known
+  regressions in the PR instead of holding it open.
+- Agents do not merge without the maintainer's instruction.
 - PR descriptions for AI-assisted work **must** include:
     - Why this is not duplicating an existing PR.
     - Test commands run and results (for unit tests, reproducible pytest command and exact pytest summary line including time).
@@ -40,7 +42,7 @@ Do not open one-off PRs for tiny edits (single typo, isolated style change, one 
 - User-visible changes (features, CLI args, config fields, env vars, models,
   hardware, defaults, deprecations) must update the rendered docs in the same PR;
   follow [Documenting User-Visible Changes](docs/contributing/README.md#documenting-user-visible-changes).
-- Before opening a PR (drafts included) or requesting re-review, run the [`pr-checklist`](.agents/skills/pr-checklist/SKILL.md) skill and address its findings.
+- Before opening a PR or pushing review fixes, run the [`pr-checklist`](.agents/skills/pr-checklist/SKILL.md) skill and address its findings.
 
 ### Fail-closed behavior
 
