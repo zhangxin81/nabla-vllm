@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import types
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -27,6 +28,7 @@ from tests.v1.attention.utils import (  # noqa: E402
     create_common_attn_metadata,
     create_vllm_config,
 )
+from tests.v1.kv_connector.unit.utils import scheduler_test_model  # noqa: E402
 from vllm.config import SpeculativeConfig, set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
@@ -82,7 +84,7 @@ class _TestGatedNorm:
 
 def _make_vllm_config():
     config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
+        model_name=scheduler_test_model().name,
         block_size=BLOCK_SIZE,
         hf_config_override={"linear_key_head_dim": K},
     )
@@ -268,8 +270,16 @@ def test_fused_forward_uses_packed_entrypoint() -> None:
             [SPEC_TOKENS, 64],
             None,
             [NUM_SPEC, -1],
+            1,
+            id="mixed-mtp-spec-prefix",
+        ),
+        pytest.param(
+            [96, 128],
+            [64, SPEC_TOKENS],
+            None,
+            [-1, NUM_SPEC],
             0,
-            id="mixed-mtp-falls-back",
+            id="mixed-mtp-interleaved-falls-back",
         ),
         pytest.param([96], [64], None, [-1], 0, id="pure-prefill"),
         pytest.param([128], [1], None, [-1], 0, id="pure-decode"),
@@ -375,9 +385,14 @@ def test_fused_model_path_matches_reference(
         norm_weight,
         output_gate_activation,
     )
+    ref_context = types.SimpleNamespace(
+        attn_metadata={
+            PREFIX: dataclasses.replace(metadata, is_spec_prefix_contiguous=False)
+        }
+    )
     reference_out = torch.zeros_like(output_gate)
     with patch.object(
-        qwen_gdn_linear_attn, "get_forward_context", return_value=context
+        qwen_gdn_linear_attn, "get_forward_context", return_value=ref_context
     ):
         reference_layer._forward_core(
             mixed_qkv=mixed_qkv.clone(),
@@ -424,4 +439,123 @@ def test_fused_model_path_matches_reference(
         reference_layer.kv_cache[1],
         atol=3e-2,
         rtol=3e-2,
+    )
+
+
+@pytest.mark.parametrize(
+    "seq_lens,query_lens,draft_tokens",
+    [
+        pytest.param([128, 96], [SPEC_TOKENS, 64], [NUM_SPEC, -1], id="spec-prefix"),
+        pytest.param(
+            [128, 96, 70, 40, 16],
+            [SPEC_TOKENS, 64, 1, 30, 0],
+            [NUM_SPEC, -1, -1, -1, -1],
+            id="spec-prefix-reclassified-and-padding",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_forward_core_spec_prefix_slice_matches_gather_scatter(
+    seq_lens: list[int],
+    query_lens: list[int],
+    draft_tokens: list[int],
+) -> None:
+    """Without an output gate the spec rows go through the recurrent update
+    kernel; slicing a spec-prefix batch must match gathering by token index on
+    the output and both state pools."""
+    torch.manual_seed(2)
+    device = torch.device("cuda")
+    vllm_config = _make_vllm_config()
+    builder = GDNAttentionMetadataBuilder(
+        kv_cache_spec=MambaSpec(
+            block_size=BLOCK_SIZE,
+            shapes=((16, 64),),
+            dtypes=(torch.float16,),
+        ),
+        layer_names=[PREFIX],
+        vllm_config=vllm_config,
+        device=device,
+    )
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    common.block_table_tensor.add_(1)
+    with set_current_vllm_config(vllm_config):
+        meta_slice = builder.build(
+            common_prefix_len=0,
+            common_attn_metadata=common,
+            num_accepted_tokens=torch.ones(
+                batch.batch_size, dtype=torch.int32, device=device
+            ),
+            num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
+        )
+    assert meta_slice.is_spec_prefix_contiguous
+    assert meta_slice.num_prefills > 0 and meta_slice.num_spec_decodes > 0
+    meta_gather = dataclasses.replace(meta_slice, is_spec_prefix_contiguous=False)
+
+    state_indices = [
+        indices
+        for indices in (
+            meta_slice.spec_state_indices_tensor,
+            meta_slice.non_spec_state_indices_tensor,
+        )
+        if indices is not None and indices.numel() > 0
+    ]
+    pool_size = max(int(indices.max().item()) for indices in state_indices) + 1
+    conv_state_shape, temporal_state_shape = (
+        MambaStateShapeCalculator.gated_delta_net_state_shape(
+            1, H, HV, K, V, CONV_KERNEL, NUM_SPEC
+        )
+    )
+    conv_state_seed = 0.05 * torch.randn(
+        pool_size, *conv_state_shape, dtype=torch.bfloat16, device=device
+    )
+    ssm_state_seed = 0.01 * torch.randn(
+        pool_size, *temporal_state_shape, dtype=torch.float32, device=device
+    )
+    a_log = 0.1 * torch.randn(HV, dtype=torch.float32, device=device)
+    dt_bias = 0.1 * torch.randn(HV, dtype=torch.float32, device=device)
+    conv_weight = 0.1 * torch.randn(
+        CONV_DIM, 1, CONV_KERNEL, dtype=torch.bfloat16, device=device
+    )
+    num_tokens = batch.compute_num_tokens()
+    mixed_qkv = 0.1 * torch.randn(
+        num_tokens, CONV_DIM, dtype=torch.bfloat16, device=device
+    )
+    b = 0.1 * torch.randn(num_tokens, HV, dtype=torch.bfloat16, device=device)
+    a = 0.1 * torch.randn_like(b)
+
+    outputs, layers = [], []
+    for meta in (meta_slice, meta_gather):
+        layer = _build_layer(
+            vllm_config,
+            conv_state_seed.clone(),
+            ssm_state_seed.clone(),
+            a_log,
+            dt_bias,
+            conv_weight,
+            torch.ones(V, device=device),
+            "silu",
+        )
+        context = types.SimpleNamespace(attn_metadata={PREFIX: meta})
+        out = torch.full(
+            (num_tokens, HV, V), torch.nan, dtype=torch.bfloat16, device=device
+        )
+        with patch.object(
+            qwen_gdn_linear_attn, "get_forward_context", return_value=context
+        ):
+            num_normed = layer._forward_core(
+                mixed_qkv=mixed_qkv.clone(), b=b, a=a, core_attn_out=out
+            )
+        assert num_normed == 0
+        outputs.append(out)
+        layers.append(layer)
+
+    torch.testing.assert_close(
+        layers[0].kv_cache[0], layers[1].kv_cache[0], atol=0, rtol=0
+    )
+    torch.testing.assert_close(outputs[0], outputs[1], atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(
+        layers[0].kv_cache[1], layers[1].kv_cache[1], atol=3e-2, rtol=3e-2
     )
