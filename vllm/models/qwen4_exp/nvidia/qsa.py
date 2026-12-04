@@ -64,6 +64,7 @@ from vllm.v1.hisparse.runtime import (
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVCacheSpec,
     SparseCacheRole,
     get_kv_quant_mode,
 )
@@ -165,6 +166,14 @@ class Qwen4ExpQSAQKVIndexerLinear(MergedColumnParallelLinear):
 
 class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
     """Order decodes first and add the batch fields HiSparse reads."""
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> int | None:
+        # Varlen decode graphs are not validated with HiSparse.
+        del vllm_config, kv_cache_spec
+        return None
 
     def __init__(
         self,
