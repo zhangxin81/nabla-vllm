@@ -2626,7 +2626,15 @@ class MambaManager(SingleTypeKVCacheManager):
                 block_size=self.block_size,
                 replace_existing_hashes=True,
             )
-        if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+        # Full-block boundaries belong to ``cache_blocks``: it retains the
+        # reachable ones and skips blocks in ``_mid_block_states``, whose state
+        # is not their block end. Re-keying one here would publish that stale
+        # state under the full-block hash.
+        if (
+            num_tokens <= 0
+            or num_tokens % hash_block_size != 0
+            or num_tokens % self.block_size == 0
+        ):
             return None
         latest_prompt_hash_boundary = get_reusable_prefix_length(
             request.num_prompt_tokens,
@@ -2645,7 +2653,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return None
 
-        block_idx = cdiv(num_tokens, self.block_size) - 1
+        block_idx = num_tokens // self.block_size
         blocks = self.req_to_blocks[request.request_id]
         if block_idx >= len(blocks):
             return None
@@ -2664,7 +2672,7 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
-        if partial_hash is not None and num_tokens % self.block_size:
+        if partial_hash is not None:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx
             # Producer of this partial tail: the boundary state currently lives
