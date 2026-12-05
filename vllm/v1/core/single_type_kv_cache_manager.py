@@ -2626,9 +2626,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 block_size=self.block_size,
                 replace_existing_hashes=True,
             )
-        # A full-block boundary is either retained by ``cache_blocks`` or held
-        # by a block whose state is not its block end (``_mid_block_states``);
-        # re-keying it here would publish a stale state under the full-block hash.
+        # Full-block boundaries belong to ``cache_blocks``: it retains the
+        # reachable ones and skips blocks in ``_mid_block_states``, whose state
+        # is not their block end. Re-keying one here would publish that stale
+        # state under the full-block hash.
         if (
             num_tokens <= 0
             or num_tokens % hash_block_size != 0
