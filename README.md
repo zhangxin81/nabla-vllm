@@ -1,10 +1,20 @@
 # nabla-vllm: CUDA vLLM inference for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash
 
-> A CUDA-first vLLM downstream for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash, focused on prefill/decode disaggregation (P/D), NIXL / CUDA IPC, and H20 / H100 / B200 deployments.
+> A CUDA-first, specialized vLLM fork for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash, focused on prefill/decode disaggregation (P/D), NIXL / CUDA IPC, and H20 / H100 / B200 deployments.
 
 nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 **DeepSeek-V4.1-Flash** 构建专用推理运行时。硬件范围限定为 NVIDIA CUDA，
 保留 H20、H100、B200 等架构各自需要的执行路径。
+
+## 适合谁 / Who should start here
+
+如果你在搜下面这些组合，这个仓库基本就是对应入口：
+
+- `Qwen3.8-Flash-Next vLLM fork`
+- `DeepSeek-V4.1-Flash CUDA inference`
+- `prefill/decode disaggregation with NIXL`
+- `same-host CUDA IPC for disaggregated serving`
+- `H20 / H100 / B200 vLLM serving notes`
 
 ## 这是什么 / What this repo is
 
@@ -13,12 +23,18 @@ nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 - **重点能力**：prefill/decode disaggregation（P/D 分离）、NixlConnector、同机 CUDA IPC、FlashMLA、CUDA graph、host planning。
 - **入口兼容性**：包名和主要 CLI 为 `nabla-vllm`，Python import path 和兼容命令继续使用 `vllm` 名称。
 
+## 与上游关系 / nabla-vllm vs upstream vLLM
+
+- **上游 vLLM** 适合更广的模型、硬件和社区默认行为。
+- **nabla-vllm** 适合上面两个目标模型、NVIDIA CUDA、P/D 分离，以及这里记录的下游优化和实测。
+- **兼容性策略**：命令和 import 尽量保持 `vllm` 习惯，但支持范围故意收窄，按文档里的模型、配置和 benchmark 边界来读。
+
 ## 关键词 / Searchable topics
 
-如果你在找这些内容，这个仓库就是对应入口：**Qwen3.8-Flash-Next**、**DeepSeek-V4.1-Flash**、
-**vLLM**、**CUDA inference**、**LLM serving**、**prefill/decode disaggregation**、
-**P/D disaggregation**、**NIXL**、**NixlConnector**、**CUDA IPC**、**H20**、
-**H100**、**B200**、**FlashMLA**。
+核心关键词覆盖：**Qwen3.8-Flash-Next**、**DeepSeek-V4.1-Flash**、
+**vLLM fork**、**CUDA inference**、**LLM serving**、
+**prefill/decode disaggregation**、**disaggregated serving**、**NIXL**、
+**NixlConnector**、**CUDA IPC**、**H20**、**H100**、**B200**、**FlashMLA**。
 
 我们保留目标模型所需的调度、并行、通信和内核能力，逐步删除无关后端和模型依赖。
 每次裁剪或重构都要能说明它改变了什么，并用同配置的服务基线验证正确性、吞吐和延迟。
@@ -27,6 +43,7 @@ nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 
 - [文档首页](docs/README.md)：安装、模型范围、P/D 配置和性能记录总入口。
 - [快速开始](docs/getting_started/quickstart.md)：从仓库构建并跑通目标模型。
+- [在线服务](docs/serving/online_serving/README.md)：从 `nabla-vllm` / `vllm serve` 启动目标模型服务。
 - [模型范围](docs/models/supported_models.md)：确认 checkpoint architecture 和验证边界。
 - [NIXL P/D 配置](docs/features/nixl_connector_usage.md)：检查同机 P/D、缓存几何和 CUDA IPC 前提。
 - [PR 集成记录](docs/design/nabla_vllm_pr_integration.md)：看哪些上游 PR 已被吸收、适配和验证。

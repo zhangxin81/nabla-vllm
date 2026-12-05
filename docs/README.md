@@ -1,16 +1,31 @@
 # nabla-vllm docs: Qwen3.8-Flash-Next / DeepSeek-V4.1-Flash CUDA inference
 
-> Documentation for a CUDA-first vLLM downstream focused on Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, prefill/decode disaggregation (P/D), NIXL, and CUDA IPC.
+> Documentation for a CUDA-first, specialized vLLM fork focused on Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, prefill/decode disaggregation (P/D), NIXL, and CUDA IPC.
 
 nabla-vllm 是独立维护的 vLLM downstream / specialized fork，面向 **Qwen3.8-Flash-Next** 和
 **DeepSeek-V4.1-Flash** 的 NVIDIA CUDA 推理。项目聚焦目标模型的执行路径、
 P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形状记录性能与正确性。
 
+## 适合谁 / Who should start with these docs
+
+如果你在找下面这些内容，先从这套文档开始：
+
+- `Qwen3.8-Flash-Next vLLM serving`
+- `DeepSeek-V4.1-Flash on NVIDIA CUDA`
+- `prefill/decode disaggregation with NIXL or CUDA IPC`
+- `H20 / H100 benchmark-backed vLLM fork`
+
 ## 关键词 / Searchable topics
 
-Qwen3.8-Flash-Next、DeepSeek-V4.1-Flash、vLLM、CUDA inference、LLM serving、
-prefill/decode disaggregation、P/D disaggregation、NIXL、NixlConnector、
+Qwen3.8-Flash-Next、DeepSeek-V4.1-Flash、vLLM fork、CUDA inference、LLM serving、
+prefill/decode disaggregation、P/D disaggregation、disaggregated serving、NIXL、NixlConnector、
 CUDA IPC、H20、H100、B200、FlashMLA。
+
+## 与上游关系 / nabla-vllm vs upstream vLLM
+
+- 需要更广的模型和硬件矩阵，先看上游 vLLM 文档。
+- 需要这两个目标模型的 CUDA-first 运行时、P/D 方案和下游 patch / benchmark 记录，再看 nabla-vllm。
+- 这套文档默认把 `nabla-vllm` 当成收窄后的 specialized fork，而不是上游通用能力的完整镜像。
 
 ## 目标模型和执行范围 / Scope
 
@@ -32,8 +47,10 @@ CUDA IPC、H20、H100、B200、FlashMLA。
 - [快速开始](getting_started/quickstart.md)：使用本仓库和已有目标模型权重。
 - [CUDA 安装与构建](getting_started/installation/README.md)：核对源码与二进制版本。
 - [模型范围](models/supported_models.md)：确认 checkpoint architecture 和验证范围。
-- [离线推理](serving/offline_inference.md)与[在线服务](serving/online_serving/README.md)。
+- [离线推理](serving/offline_inference.md)：直接跑通目标模型。
+- [在线服务](serving/online_serving/README.md)：用 `nabla-vllm` / `vllm serve` 启动服务。
 - [NIXL P/D 配置](features/nixl_connector_usage.md)：检查传输与缓存条件。
+- [H100 对照](benchmarks/nabla-vllm/h100-cache-rollback-20261122.md) 与 [H20 优化记录](benchmarks/nabla-vllm/h20-input-host-planning-20261123.md)：查看当前版本的性能证据。
 
 ## 性能证据对应具体版本 / Benchmarks and validation
 
