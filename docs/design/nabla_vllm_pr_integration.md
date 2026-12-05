@@ -6,6 +6,10 @@ covering-region cache adaptations below describe the historical integration.
 The current cache runtime restores upstream `8e45c458f6`; kernel and IPC
 contributions remain. See [current cache policy](specialized_hybrid_cache.md).
 
+PRs screened after v0.1.0, whether ported, rejected after H100 measurement or
+ruled out by source comparison, are recorded in the
+[upstream PR intake log](nabla_vllm_upstream_intake.md).
+
 The current integration uses upstream baseline
 `8e45c458f619dbabff879c0f53c58fd9f296e983`. The original specialization used
 `898a7c68c2d1e869ebde2ce25ffbfc1e253bf0b4`. Source PRs are pinned
