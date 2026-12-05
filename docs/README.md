@@ -1,10 +1,18 @@
-# nabla-vllm
+# nabla-vllm docs: Qwen3.8-Flash-Next / DeepSeek-V4.1-Flash CUDA inference
 
-nabla-vllm 是独立维护的 vLLM 下游，面向 **Qwen3.8-Flash-Next** 和
+> Documentation for a CUDA-first vLLM downstream focused on Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, prefill/decode disaggregation (P/D), NIXL, and CUDA IPC.
+
+nabla-vllm 是独立维护的 vLLM downstream，面向 **Qwen3.8-Flash-Next** 和
 **DeepSeek-V4.1-Flash** 的 NVIDIA CUDA 推理。项目聚焦目标模型的执行路径、
 P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形状记录性能与正确性。
 
-## 目标模型和执行范围
+## 关键词 / Searchable topics
+
+Qwen3.8-Flash-Next、DeepSeek-V4.1-Flash、vLLM、CUDA inference、LLM serving、
+prefill/decode disaggregation、P/D disaggregation、NIXL、NixlConnector、
+CUDA IPC、H20、H100、B200、FlashMLA。
+
+## 目标模型和执行范围 / Scope
 
 | 范围 | 当前定位 |
 | --- | --- |
@@ -19,7 +27,7 @@ P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形�
 不同量化格式和并行拓扑以各自的检查与实测为准。CPU／ROCm／XPU／TPU 推理平台
 及无关的 native 模型注册已移除；上游的通用模型和硬件目录不代表本项目能力。
 
-## 从目标模型配置开始
+## 从目标模型配置开始 / Quick start
 
 - [快速开始](getting_started/quickstart.md)：使用本仓库和已有目标模型权重。
 - [CUDA 安装与构建](getting_started/installation/README.md)：核对源码与二进制版本。
@@ -27,7 +35,7 @@ P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形�
 - [离线推理](serving/offline_inference.md)与[在线服务](serving/online_serving/README.md)。
 - [NIXL P/D 配置](features/nixl_connector_usage.md)：检查传输与缓存条件。
 
-## 性能证据对应具体版本
+## 性能证据对应具体版本 / Benchmarks and validation
 
 [下游 PR 集成](design/nabla_vllm_pr_integration.md)记录源提交和实际适配。
 [上游 PR 吸收记录](design/nabla_vllm_upstream_intake.md)记录每日筛选 vLLM 和 SGLang PR 的结论：
@@ -45,7 +53,7 @@ P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形�
 [Qwen 共享专家门控](benchmarks/nabla-vllm/qwen-shared-gate-20261125.md)
 记录相对已融合 MoE 基线的 40 点服务对照、组内重复波动和固定质量检查。
 
-## 来源和贡献
+## 来源和贡献 / Upstream, history, and contributions
 
 上游来源是 [vLLM](https://github.com/vllm-project/vllm)，沿用 Apache-2.0 许可和
 源码版权。main 已整理为单一初始快照，旧 checkout 迁移见

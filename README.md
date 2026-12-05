@@ -1,11 +1,38 @@
-# nabla-vllm
+# nabla-vllm: CUDA vLLM inference for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash
+
+> A CUDA-first vLLM downstream for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash, focused on prefill/decode disaggregation (P/D), NIXL / CUDA IPC, and H20 / H100 / B200 deployments.
 
 nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 **DeepSeek-V4.1-Flash** 构建专用推理运行时。硬件范围限定为 NVIDIA CUDA，
 保留 H20、H100、B200 等架构各自需要的执行路径。
 
+## 这是什么 / What this repo is
+
+- **定位**：面向 `Qwen3.8-Flash-Next` 和 `DeepSeek-V4.1-Flash` 的专用推理运行时，也是围绕这两个模型裁剪、验证和吸收优化的 vLLM downstream。
+- **硬件**：NVIDIA CUDA；保留 H20、H100、B200 等架构各自需要的执行路径。
+- **重点能力**：prefill/decode disaggregation（P/D 分离）、NixlConnector、同机 CUDA IPC、FlashMLA、CUDA graph、host planning。
+- **入口兼容性**：包名和主要 CLI 为 `nabla-vllm`，Python import path 和兼容命令继续使用 `vllm` 名称。
+
+## 关键词 / Searchable topics
+
+如果你在找这些内容，这个仓库就是对应入口：**Qwen3.8-Flash-Next**、**DeepSeek-V4.1-Flash**、
+**vLLM**、**CUDA inference**、**LLM serving**、**prefill/decode disaggregation**、
+**P/D disaggregation**、**NIXL**、**NixlConnector**、**CUDA IPC**、**H20**、
+**H100**、**B200**、**FlashMLA**。
+
 我们保留目标模型所需的调度、并行、通信和内核能力，逐步删除无关后端和模型依赖。
 每次裁剪或重构都要能说明它改变了什么，并用同配置的服务基线验证正确性、吞吐和延迟。
+
+## 快速入口 / Quick links
+
+- [文档首页](docs/README.md)：安装、模型范围、P/D 配置和性能记录总入口。
+- [快速开始](docs/getting_started/quickstart.md)：从仓库构建并跑通目标模型。
+- [模型范围](docs/models/supported_models.md)：确认 checkpoint architecture 和验证边界。
+- [NIXL P/D 配置](docs/features/nixl_connector_usage.md)：检查同机 P/D、缓存几何和 CUDA IPC 前提。
+- [PR 集成记录](docs/design/nabla_vllm_pr_integration.md)：看哪些上游 PR 已被吸收、适配和验证。
+- [缓存回退与 Connector 对照](docs/benchmarks/nabla-vllm/h100-cache-rollback-20261122.md)：看当前默认版本相对原始 vLLM 的 H100 服务结果。
+
+## 近期 H20/H100 记录
 
 目标模型的 PLE 输入准备、工作区 view、Humming buffer 计划和 IPC 注册地址查找
 已减少重复构造；H20／H100 默认覆盖到 1024-token prefill Graph，显式配置优先。
@@ -13,8 +40,6 @@ nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 [SM90 推理配置](docs/configuration/optimization.md#nabla-sm90-graph-coverage-and-host-planning)。
 各项 feature 的组件收益、正式组合的 H20 服务结果和输出差异见
 [输入准备与 CPU 计划优化记录](docs/benchmarks/nabla-vllm/h20-input-host-planning-20261123.md)。
-
-[文档首页](docs/README.md)提供安装、模型、P/D 和性能入口。
 
 v0.1 的 [Qwen3.8 H100 算子现状](docs/benchmarks/nabla-vllm/qwen38-h100-operator-profile-20261124.md)
 记录了最新推理源码在 8×H100、4P4D、TP4／EP4、NixlConnector CUDA IPC 下的
@@ -26,12 +51,12 @@ HC／通信重叠量均由 Nsight trace 复算；profiler 耗时与下方服务�
 UE8M0 FP8 量化融合。8×H100、4P4D、TP4／EP4、NixlConnector CUDA IPC 的
 54 点对照中，18 个配对吞吐比中位数为 **1.0198**，TTFT 比为 **0.9693**，
 TPOT 比为 **0.9855**。六组负载的吞吐中位变化为 +0.88%～+3.30%，仍有单轮
-退化和基线漂移；完整结果及数值边界见验收记录。这是相对此次 nabla 基线的增量，
+退化和基线漂移；完整结果及数值边界见验收记录。这是相对于此次 nabla 基线的增量，
 不能与下方历史上游对照的收益相加。
 QSA 的 72 点后续对照未显示稳定服务收益，候选已回退；
 本轮按要求完成第 1、2、4、5 项验证，保留第 4 项融合，第 3 项未实施。
 
-## 为什么维护 nabla-vllm
+## 为什么维护 nabla-vllm / Why this repo exists
 
 性能优势是这个代码库的主要目标。我们聚焦两个目标模型、NVIDIA CUDA 和
 P/D 分离，把适用的优化放进可运行、可复测的组合，再用固定源码的原始 vLLM
