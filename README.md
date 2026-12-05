@@ -8,7 +8,7 @@ nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 
 ## 这是什么 / What this repo is
 
-- **定位**：面向 `Qwen3.8-Flash-Next` 和 `DeepSeek-V4.1-Flash` 的专用推理运行时，也是围绕这两个模型裁剪、验证和吸收优化的 vLLM downstream。
+- **定位**：面向 `Qwen3.8-Flash-Next` 和 `DeepSeek-V4.1-Flash` 的专用推理运行时，也是围绕这两个模型裁剪、验证和吸收优化的 vLLM downstream / specialized fork。
 - **硬件**：NVIDIA CUDA；保留 H20、H100、B200 等架构各自需要的执行路径。
 - **重点能力**：prefill/decode disaggregation（P/D 分离）、NixlConnector、同机 CUDA IPC、FlashMLA、CUDA graph、host planning。
 - **入口兼容性**：包名和主要 CLI 为 `nabla-vllm`，Python import path 和兼容命令继续使用 `vllm` 名称。

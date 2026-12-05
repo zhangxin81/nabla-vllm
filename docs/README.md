@@ -2,7 +2,7 @@
 
 > Documentation for a CUDA-first vLLM downstream focused on Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, prefill/decode disaggregation (P/D), NIXL, and CUDA IPC.
 
-nabla-vllm 是独立维护的 vLLM downstream，面向 **Qwen3.8-Flash-Next** 和
+nabla-vllm 是独立维护的 vLLM downstream / specialized fork，面向 **Qwen3.8-Flash-Next** 和
 **DeepSeek-V4.1-Flash** 的 NVIDIA CUDA 推理。项目聚焦目标模型的执行路径、
 P/D 分离和目标算子优化，按固定源码、硬件、精度和请求形状记录性能与正确性。
 
