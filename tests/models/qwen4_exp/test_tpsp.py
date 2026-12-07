@@ -424,6 +424,38 @@ def test_ple_cache_survives_token_layout_transitions(tmp_path) -> None:
     )
 
 
+def test_hc_sp_min_tokens_default_follows_layout_support() -> None:
+    """Unset, the threshold is the measured break-even point where the
+    replicated layout is supported and 0 (shard every forward) elsewhere; an
+    explicit value is validated instead of silently ignored."""
+    supported = dict(tensor_parallel_size=4, enable_hc_sp=True)
+
+    def config(**overrides: object) -> VllmConfig:
+        parallel = {k: v for k, v in overrides.items() if k != "additional_config"}
+        return VllmConfig(
+            parallel_config=ParallelConfig(**{**supported, **parallel}),
+            additional_config=overrides.get("additional_config", {}),
+        )
+
+    with patch.object(
+        current_platform, "is_device_capability_family", return_value=True
+    ):
+        get = qwen4_model.get_hc_sp_min_tokens
+        assert get(config()) == qwen4_model.HC_SP_MIN_TOKENS
+        # Data parallelism has no replicated layout; MoE sequence parallelism
+        # needs DP and is covered by the same check.
+        assert get(config(data_parallel_size=2)) == 0
+        with pytest.raises(ValueError, match="hc_sp_min_tokens requires"):
+            get(
+                config(data_parallel_size=2, additional_config={"hc_sp_min_tokens": 16})
+            )
+        assert get(config(additional_config={"hc_sp_min_tokens": 0})) == 0
+    with patch.object(
+        current_platform, "is_device_capability_family", return_value=False
+    ):
+        assert get(config()) == 0
+
+
 _hc_layout_rows: list[tuple[int, int]] = []
 
 
@@ -463,7 +495,12 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    for min_tokens in (4, 0):
+    # (threshold, or None for the default; forwards below it stay replicated)
+    for min_tokens, replicated_below in (
+        (4, 4),
+        (0, 0),
+        (None, qwen4_model.HC_SP_MIN_TOKENS),
+    ):
         with vllm_runner(
             model,
             tensor_parallel_size=4,
@@ -477,7 +514,9 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             enable_chunked_prefill=True,
             enable_prefix_caching=True,
             enable_hc_sp=True,
-            additional_config={"hc_sp_min_tokens": min_tokens},
+            additional_config=(
+                {} if min_tokens is None else {"hc_sp_min_tokens": min_tokens}
+            ),
             enforce_eager=True,
         ) as runner:
             runner.apply_model(_observe_hc_layout)
@@ -497,16 +536,17 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             layouts = runner.apply_model(_observed_hc_layout)
             assert len(layouts) == 4
             for rows in layouts:
-                assert (2, 2 if min_tokens else 1) in rows
-                assert (4, 1) in rows
+                for tokens in (2, 4):
+                    assert (tokens, tokens if tokens < replicated_below else 1) in rows
                 assert any(tokens > 4 for tokens, _ in rows)
             outputs.append(runs)
-    check_logprobs_close(
-        outputs_0_lst=outputs[0],
-        outputs_1_lst=outputs[1],
-        name_0="adaptive_hc_sp",
-        name_1="static_hc_sp",
-    )
+    for other in outputs[1:]:
+        check_logprobs_close(
+            outputs_0_lst=outputs[0],
+            outputs_1_lst=other,
+            name_0="adaptive_hc_sp",
+            name_1="hc_sp_other_threshold",
+        )
 
 
 @pytest.mark.skipif(
@@ -527,7 +567,8 @@ def test_hc_sp_min_tokens_mtp_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    for min_tokens in (128, 0):
+    # The default threshold, then static HC-SP.
+    for min_tokens in (None, 0):
         with vllm_runner(
             model,
             tensor_parallel_size=4,
@@ -541,14 +582,17 @@ def test_hc_sp_min_tokens_mtp_serving(vllm_runner) -> None:
             enable_chunked_prefill=True,
             enable_prefix_caching=False,
             enable_hc_sp=True,
-            additional_config={"hc_sp_min_tokens": min_tokens},
+            additional_config=(
+                {} if min_tokens is None else {"hc_sp_min_tokens": min_tokens}
+            ),
             speculative_config={
                 "method": "mtp",
                 "num_speculative_tokens": 4,
             },
         ) as runner:
-            # 32 requests put 160 tokens in a verify step (sharded) and 32 in
-            # each draft step (replicated); 4 requests keep both replicated.
+            # 32 requests put 160 tokens in a verify step and 32 in each draft
+            # step, both sharded by the default; 4 requests keep the 4-token
+            # draft steps replicated and shard the 20-token verify steps.
             runs: list[TokensTextLogprobs] = []
             for count in (32, 4):
                 responses = runner.llm.generate(

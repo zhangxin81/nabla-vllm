@@ -252,40 +252,56 @@ For models that are too large to fit on a single GPU (like 70B parameter models)
 ### Qwen3.8-Flash-Next HC Sequence Parallelism
 
 `--enable-hc-sp` shards Qwen3.8-Flash-Next's hyper-connection (HC) and
-per-layer embedding (PLE) computation across TP ranks. It reduces replicated
-prefill work, but its gather/scatter operations can add latency at small batches.
+per-layer embedding (PLE) computation across TP ranks. Each rank then runs
+those kernels on its share of the token rows, and the per-layer TP all-reduce
+becomes an all-gather before attention and a reduce-scatter after it. The
+gather and scatter cost more than the sharded kernels save when a forward
+carries few tokens, so a forward with fewer than 16 tokens keeps the HC rows
+replicated and all-reduces the attention and MoE outputs instead.
 
-On a single SM90 node, optionally enable `hc_sp_small_batch_fallback`, a boolean
-field in `--additional-config`, to keep HC token rows replicated when the
-physical token count is smaller than TP:
+On 4×H100 at TP4 with MTP (4 draft tokens) and FP8 KV, one model step takes
+this long with `--enable-hc-sp`, relative to a run without it:
+
+| Forward | Tokens | Step time |
+| --- | --- | --- |
+| Verify, 1 request | 5 | unchanged (sharded: +7.7%) |
+| Verify, 4 requests | 20 | −2.0% |
+| Verify, 8 requests | 40 | −2.9% |
+| Verify, 16 requests | 80 | +0.5% |
+| Verify, 32 requests | 160 | −1.0% |
+| Verify, 64 requests | 320 | −1.1% |
+| 4K prefill + 64 verify requests | 4416 | −8.8% |
+| 2K prefill chunk | 2048 | −10.8% |
+| 8K prefill | 8192 | −10.8% |
+
+The 80-token step is the one dip: with 20 rows per rank, the HC down
+projection takes the small-M kernel, which is slower there than the GEMM on
+80 replicated rows.
+
+The threshold applies to the padded token count of each forward, so request
+concurrency or input length alone does not determine the path, and CUDA graph
+padding can move a batch above it. KV and recurrent cache ownership are
+unchanged across layouts.
+
+To change the threshold, set `hc_sp_min_tokens`, an integer field in
+`--additional-config`. `0` shards every forward:
 
 ```bash
 vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
   --tensor-parallel-size 4 \
-  --enable-expert-parallel \
-  --moe-backend flashinfer_cutlass \
   --enable-hc-sp \
-  -cc.mode=0 \
-  --additional-config '{"hc_sp_small_batch_fallback": true}'
+  --additional-config '{"hc_sp_min_tokens": 0}'
 ```
 
-The fallback defaults to `false`; omitting it preserves static HC-SP behavior.
-EP is enabled in this example but is not a requirement of the fallback.
-Larger batches retain the existing SP path. Selection uses the padded token
-dimension of each model forward, so request concurrency or input length alone
-does not determine the path. CUDA graph padding can move a batch above the
-threshold. KV and recurrent cache ownership remain unchanged across layouts.
+Keeping the rows replicated requires DP=1, PP=1, no context parallelism, no
+MoE sequence parallelism, no LoRA, a MoE backend other than
+`deep_gemm_mega_moe`, and SM90. Elsewhere every forward is sharded.
+`torch.compile`, CUDA graphs and speculative decoding are supported. An
+explicit `hc_sp_min_tokens` that conflicts with these requirements fails
+during model construction.
 
-The fallback requires DP=1, PP=1, no context parallelism, no MoE sequence
-parallelism, no speculative decoding or LoRA, and a MoE backend other than
-`deep_gemm_mega_moe`. The example selects the validated `flashinfer_cutlass`
-backend. Use `-cc.mode=0` (`CompilationMode.NONE`) to disable `torch.compile`;
-CUDA graphs are supported.
-Unsupported explicit opt-ins fail during model construction.
-
-Validation covers the FP8 checkpoint on 4×H20 at TP4/DP1/EP4. Benchmark the
-intended workload: the fallback targets small-batch decode communication and
-does not guarantee lower TTFT for every request.
+The threshold was measured on H100; benchmark the intended workload before
+relying on it for another GPU or TP size.
 
 ### Pipeline Parallelism (PP)
 

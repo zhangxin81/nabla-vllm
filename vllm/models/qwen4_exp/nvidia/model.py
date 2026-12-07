@@ -444,29 +444,41 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+# Below this many tokens per forward, sharding the HC rows saves less than
+# the all-gather / reduce-scatter pair costs (H100, TP4: +7.7% on a 5-token
+# verify step, -2.0% on 20 tokens).
+HC_SP_MIN_TOKENS = 16
+
+
+def hc_sp_min_tokens_supported(vllm_config: VllmConfig) -> bool:
+    """Whether HC-SP may keep the token rows replicated in small forwards."""
+    parallel = vllm_config.parallel_config
+    return (
+        is_hc_sequence_parallel_enabled(vllm_config)
+        and not parallel.use_sequence_parallel_moe
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.nnodes == 1
+        and vllm_config.lora_config is None
+        and vllm_config.kernel_config.moe_backend not in NATIVE_MEGA_MOE_BACKENDS
+        and current_platform.is_device_capability_family(90)
+    )
+
+
 def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
     """Per-forward token count from which HC-SP shards the token rows.
 
     Forwards with fewer tokens keep the rows replicated and all-reduce the
-    attention and MoE outputs instead. The default of `0` keeps every forward
-    on the SP path.
+    attention and MoE outputs instead. Unset, the threshold is
+    `HC_SP_MIN_TOKENS` where the replicated layout is supported and `0` (every
+    forward sharded) elsewhere.
     """
     extra = vllm_config.additional_config
     if not isinstance(extra, dict) or "hc_sp_min_tokens" not in extra:
-        return 0
-    parallel = vllm_config.parallel_config
-    if (
-        not is_hc_sequence_parallel_enabled(vllm_config)
-        or parallel.use_sequence_parallel_moe
-        or parallel.data_parallel_size != 1
-        or parallel.pipeline_parallel_size != 1
-        or parallel.decode_context_parallel_size != 1
-        or parallel.prefill_context_parallel_size != 1
-        or parallel.nnodes != 1
-        or vllm_config.lora_config is not None
-        or vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
-        or not current_platform.is_device_capability_family(90)
-    ):
+        return HC_SP_MIN_TOKENS if hc_sp_min_tokens_supported(vllm_config) else 0
+    if not hc_sp_min_tokens_supported(vllm_config):
         raise ValueError(
             "hc_sp_min_tokens requires single-node SM90, HC-SP, DP1/PP1, "
             "no CP/LoRA/native MegaMoE, and no MoE sequence parallelism"
