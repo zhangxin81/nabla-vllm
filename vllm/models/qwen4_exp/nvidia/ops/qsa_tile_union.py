@@ -718,12 +718,12 @@ def warmup_qsa_tile_union(
 ) -> int:
     """Compile every tile-union kernel variant; returns the variants warmed.
 
-    `kv_cache` is the owner's raw `[blocks, page, kv_heads, 2 * head_dim]`
-    cache, whose dtype and strides fix the specializations.
+    `kv_cache` is the owner's `[blocks, kv_heads, page, 2 * head_dim]` cache;
+    its dtype and strides fix the kernel specializations.
     """
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
-    num_kv_heads = key_cache.shape[1]
+    num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
     cache_dtype = (
         torch.float8_e4m3fn
@@ -738,12 +738,14 @@ def warmup_qsa_tile_union(
     chunks = cdiv(selection_width, SCAT_CH)
     warmed = 0
 
+    # The packed buffer's row stride: selection columns plus the count column.
+    row_stride_idx = selection_width + 1
     _wide_kernel.warmup(
         i32(),
         i32(),
         i32(),
         1,
-        selection_width,
+        row_stride_idx,
         TOPK=selection_width,
         G=G,
         S=16,
@@ -761,7 +763,7 @@ def warmup_qsa_tile_union(
             i32(),
             i32(),
             1,
-            selection_width,
+            row_stride_idx,
             1,
             nb,
             TOPK=selection_width,
@@ -837,7 +839,7 @@ def warmup_qsa_tile_union(
         H=group_size,
         M_PAD=triton.next_power_of_2(G * group_size),
         HD=head_dim,
-        PAGE=key_cache.shape[2],
+        PAGE=key_cache.shape[1],
         BLOCK_N=32,
         NUM_STAGES=2,
         LAZY=8.0,
