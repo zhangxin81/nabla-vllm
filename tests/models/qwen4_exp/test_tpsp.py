@@ -517,6 +517,7 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             additional_config=(
                 {} if min_tokens is None else {"hc_sp_min_tokens": min_tokens}
             ),
+            language_model_only=True,
             enforce_eager=True,
         ) as runner:
             runner.apply_model(_observe_hc_layout)
@@ -589,6 +590,7 @@ def test_hc_sp_min_tokens_mtp_serving(vllm_runner) -> None:
                 "method": "mtp",
                 "num_speculative_tokens": 4,
             },
+            language_model_only=True,
         ) as runner:
             # 32 requests put 160 tokens in a verify step and 32 in each draft
             # step, both sharded by the default; 4 requests keep the 4-token
