@@ -216,11 +216,17 @@ def _silu_mul_quant_block32_kernel(
 
 def _silu_mul_quant_block32_launch(rows: int, h: int) -> tuple[int, int, int]:
     """Pick `(BLOCK_M, BLOCK_G, num_warps)` from the H100 launch matrix."""
-    if rows <= 1000:
+    groups = h // 32
+    if rows <= 200:
+        return 8, 1, 8
+    if rows <= 400:
         return 8, 1, 4
-    if rows <= 64000:
-        return 16, 1, 2
-    return 8, h // 32, 2
+    if rows * h <= 900_000:
+        return 16, 1, 4
+    if rows <= 51200:
+        block_g = 2 if groups >= 20 and rows * h > 6_000_000 else 1
+        return 16, block_g, 2
+    return 8, groups, 2
 
 
 def _silu_mul_quant_block32(
