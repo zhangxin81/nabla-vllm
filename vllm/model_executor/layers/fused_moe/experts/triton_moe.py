@@ -6,6 +6,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
+from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation_supported,
@@ -160,6 +161,101 @@ def _silu_mul_quant_ue8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, scales
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _silu_mul_quant_block32_kernel(
+    x,
+    q,
+    scales,
+    rows,
+    h: tl.constexpr,
+    stride_x: tl.constexpr,
+    UE8M0: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    r = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    in_row = r < rows
+    base = tl.program_id(1) * BLOCK_G
+    for i in tl.static_range(BLOCK_G):
+        k = (base + i) * 32 + tl.arange(0, 32)
+        gate = tl.load(
+            x + r[:, None] * stride_x + k[None, :], mask=in_row[:, None], other=0
+        ).to(tl.float32)
+        up = tl.load(
+            x + r[:, None] * stride_x + h + k[None, :],
+            mask=in_row[:, None],
+            other=0,
+        ).to(tl.float32)
+        # CUDA packed_compute adds beta=+0 to the up half, normalizing -0.
+        up = tl.where(up == 0.0, 0.0, up)
+        silu = tl.div_rn(gate, 1.0 + tl.extra.cuda.libdevice.exp(-gate))
+        silu = silu.to(tl.bfloat16).to(tl.float32)
+        value = (silu * up).to(tl.bfloat16).to(tl.float32)
+        # CUDA fmax ignores NaN activation elements during its absmax reduction.
+        magnitude = tl.where(value == value, tl.abs(value), 0.0)
+        scale = tl.div_rn(tl.maximum(tl.max(magnitude, 1), 1e-10), 448.0)
+        if UE8M0:
+            scale = tl.maximum(tl.abs(scale), 1e-10)
+            bits = scale.to(tl.uint32, bitcast=True)
+            exponent = (bits >> 23) & 255
+            mantissa = bits & 0x7FFFFF
+            scale = ((exponent + (mantissa != 0).to(tl.uint32)) << 23).to(
+                tl.float32, bitcast=True
+            )
+        scaled = value * tl.div_rn(1.0, scale[:, None])
+        scaled = tl.where(
+            scaled == scaled, tl.minimum(tl.maximum(scaled, -448.0), 448.0), -448.0
+        )
+        tl.store(
+            q + r[:, None] * h + k[None, :],
+            scaled.to(tl.float8e4nv),
+            mask=in_row[:, None],
+        )
+        tl.store(scales + r * (h // 32) + base + i, scale, mask=in_row)
+
+
+def _silu_mul_quant_block32_launch(rows: int, h: int) -> tuple[int, int, int]:
+    """Pick `(BLOCK_M, BLOCK_G, num_warps)` from the H100 launch matrix."""
+    if rows <= 1000:
+        return 8, 1, 4
+    if rows <= 64000:
+        return 16, 1, 2
+    return 8, h // 32, 2
+
+
+def _silu_mul_quant_block32(
+    x: torch.Tensor, use_ue8m0: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse SiLU-and-mul with [1, 32]-block FP8 quantization.
+
+    Matches `torch.ops._C.silu_and_mul` followed by
+    `per_token_group_quant_fp8(..., 32)` bit for bit, for BF16 input whose
+    activation width is a multiple of 32.
+    """
+    assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.stride(1) == 1
+    rows, h = x.shape[0], x.shape[1] // 2
+    assert h * 2 == x.shape[1] and h % 32 == 0
+    q = torch.empty((rows, h), device=x.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, h // 32), device=x.device, dtype=torch.float32)
+    if rows:
+        block_m, block_g, num_warps = _silu_mul_quant_block32_launch(rows, h)
+        _silu_mul_quant_block32_kernel[
+            (triton.cdiv(rows, block_m), h // 32 // block_g)
+        ](
+            x,
+            q,
+            scales,
+            rows,
+            h,
+            x.stride(0),
+            use_ue8m0,
+            block_m,
+            block_g,
+            num_warps=num_warps,
+        )
+    return q, scales
+
+
 class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     """Triton-based fused MoE expert implementation."""
 
@@ -211,6 +307,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         self._enable_sorted_a_tma = True
         self._h100_ue8m0_activation = (
             current_platform.is_cuda() and "H100" in current_platform.get_device_name()
+        )
+        self._h100_block32_activation = (
+            current_platform.is_cuda() and current_platform.is_device_capability(90)
         )
         self.activation_key = activation_key
         super().__init__(moe_config, quant_config)
@@ -767,6 +866,24 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids if skip_invalid else None,
                 expert_map if skip_invalid else None,
                 num_align_experts,
+            )
+        elif (
+            self._h100_block32_activation
+            and activation == MoEActivation.SILU
+            and self.activation_config.clamp_limit is None
+            and self.quant_config.use_fp8_w8a8
+            and self.block_shape == [32, 32]
+            and self.quant_dtype == torch.float8_e4m3fn
+            and intermediate_cache1.dtype == torch.bfloat16
+            and a2_scale is None
+            and lora_context is None
+            and not hooked
+            and not self.quantization_emulation
+            and cache2_dim % 32 == 0
+        ):
+            logger.info_once("Using fused SiLU-and-mul block-32 FP8 quantization")
+            qintermediate_cache2, a2q_scale = _silu_mul_quant_block32(
+                intermediate_cache1.view(-1, N), is_deep_gemm_e8m0_used()
             )
         else:
             self.activation(
