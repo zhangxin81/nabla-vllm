@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -428,6 +429,20 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
+        # Mamba state slots are indexed in Mamba-group block units.
+        # `cache_config.block_size` is the minimum over prefix-cacheable
+        # groups, so a smaller attention group can pull it below the Mamba
+        # block size.
+        mamba_block_sizes = [
+            group.block_size
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.manager_config.params, MambaManager.Params)
+        ]
+        self.mamba_block_size = (
+            math.lcm(*mamba_block_sizes)
+            if mamba_block_sizes
+            else (self.cache_config.mamba_block_size or self.cache_config.block_size)
+        )
         # TODO: Support models with multiple Mamba specs that require different
         # prefill checkpoint alignments instead of selecting the first one.
         self.mamba_prefill_checkpoint_alignment = next(
@@ -578,7 +593,12 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = getattr(
+            self,
+            "mamba_block_size",
+            getattr(self.cache_config, "mamba_block_size", None)
+            or self.cache_config.block_size,
+        )
         ckpt_block_size = (
             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
         )

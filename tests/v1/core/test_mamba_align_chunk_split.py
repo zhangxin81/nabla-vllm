@@ -15,19 +15,37 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_request
+from tests.v1.kv_connector.unit.utils import scheduler_test_model
+from vllm.config import (
+    CacheConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.request import Request
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, SamplingParams
+from vllm.v1.structured_output import StructuredOutputManager
 
 from .utils import create_requests, new_kv_cache_group
 
@@ -427,3 +445,147 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_prefill_checkpoint_blocks=1,
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+
+
+# Qwen3.8-Flash-Next with MTP K=4: Mamba block 16384, attention block 1664,
+# and a block-8 ring buffer that opts out of prefix caching.
+FLASH_NEXT_MAMBA_BLOCK = 16384
+FLASH_NEXT_ATTN_BLOCK = 1664
+FLASH_NEXT_RING_BLOCK = 8
+FLASH_NEXT_BUDGET = 8192
+
+
+def _make_flash_next_scheduler(model_config: ModelConfig) -> Scheduler:
+    """Build the scheduler the way `EngineCore` does for the geometry above."""
+    scheduler_config = SchedulerConfig(
+        max_num_seqs=4,
+        max_num_batched_tokens=FLASH_NEXT_BUDGET,
+        max_model_len=65536,
+        enable_chunked_prefill=True,
+        is_encoder_decoder=model_config.is_encoder_decoder,
+        watermark=0.0,
+    )
+    cache_config = CacheConfig(
+        block_size=FLASH_NEXT_ATTN_BLOCK,
+        gpu_memory_utilization=0.9,
+        cache_dtype="auto",
+        enable_prefix_caching=True,
+    )
+    vllm_config = VllmConfig(
+        scheduler_config=scheduler_config,
+        model_config=model_config,
+        cache_config=cache_config,
+        parallel_config=ParallelConfig(),
+    )
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=FLASH_NEXT_ATTN_BLOCK,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
+    )
+    ring = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=FLASH_NEXT_RING_BLOCK,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+        )
+    )
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=FLASH_NEXT_MAMBA_BLOCK,
+            shapes=((1, 1),),
+            dtypes=(torch.float32,),
+        ),
+        enable_prefix_caching=True,
+        num_speculative_blocks=4,
+        num_prefill_checkpoint_blocks=0,
+    )
+    num_blocks = 4096
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group([f"attn.{i}" for i in range(26)], attn),
+            new_kv_cache_group([f"ring.{i}" for i in range(13)], ring),
+            new_kv_cache_group([f"gdn.{i}" for i in range(12)], mamba),
+            new_kv_cache_group([f"gdn2.{i}" for i in range(12)], mamba),
+            new_kv_cache_group([f"gdn3.{i}" for i in range(12)], mamba),
+            new_kv_cache_group(["mtp.gdn"], mamba),
+        ],
+    )
+    scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+        kv_cache_config, vllm_config
+    )
+    cache_config.block_size = min(
+        g.block_size for g in kv_cache_config.kv_cache_groups if g.prefix_cacheable
+    )
+    cache_config.num_gpu_blocks = num_blocks
+    return Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=scheduler_block_size,
+        hash_block_size=hash_block_size,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+
+
+def test_chunked_prefill_caches_mamba_state_with_smaller_attention_block() -> None:
+    """Prefix caching sets `cache_config.block_size` to the smallest cacheable
+    group (attention, 1664), which never lines up with the Mamba block (16384).
+    Chunked prefill must still stop on Mamba boundaries, or no Mamba block
+    state inside the prompt is cached and a request sharing part of the prompt
+    starts over."""
+    model_config = ModelConfig(model=scheduler_test_model().name, max_model_len=65536)
+    scheduler = _make_flash_next_scheduler(model_config)
+    assert scheduler.cache_config.block_size == FLASH_NEXT_ATTN_BLOCK
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(
+        scheduler.hash_block_size, sha256, scheduler.num_hash_lookahead_tokens
+    )
+    prompt_len = 32768
+    tokens = list(range(100, 100 + prompt_len + 200))
+
+    def make(request_id: str, prompt_tokens: list[int]) -> Request:
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=prompt_tokens,
+            sampling_params=SamplingParams(ignore_eos=True, max_tokens=2),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    req1 = make("req1", tokens[:prompt_len])
+    scheduler.add_request(req1)
+    chunk_ends: list[int] = []
+    for _ in range(16):
+        out = scheduler.schedule()
+        scheduled = [scheduler.requests[req_id] for req_id in out.num_scheduled_tokens]
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=[r.request_id for r in scheduled],
+                sampled_token_ids=[
+                    [] if r.num_computed_tokens < r.num_tokens else [0]
+                    for r in scheduled
+                ],
+            ),
+        )
+        if req1.request_id in out.num_scheduled_tokens:
+            chunk_ends.append(req1.num_computed_tokens)
+        if req1.is_finished():
+            break
+    assert req1.is_finished()
+    # A Mamba block spans two chunks, so chunks re-align at 16384. The stop at
+    # 32640 is the prompt's hash-aligned partial tail.
+    assert chunk_ends[:4] == [FLASH_NEXT_BUDGET, 16384, 24576, 32640], chunk_ends
+
+    # A request sharing 20000 tokens resumes from the state cached at 16384.
+    req2 = make("req2", tokens[:20000] + tokens[prompt_len : prompt_len + 200])
+    scheduler.add_request(req2)
+    out = scheduler.schedule()
+    resend = [r for r in out.scheduled_new_reqs if r.req_id == "req2"]
+    assert resend and resend[0].num_computed_tokens == 16384, out
