@@ -21,6 +21,7 @@ from vllm.models.qwen4_exp.nvidia import qsa_indexer
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8 as qsa_fp8_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as qsa_indexer_ops
+from vllm.models.qwen4_exp.nvidia.ops import qsa_tile_union
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -1325,27 +1326,47 @@ def test_qsa_block_expansion_correctness() -> None:
         "use_prefill_config",
         "num_requests",
         "fp8",
+        "tile_union",
     ),
     [
         # Production page sizes from hybrid-cache block alignment: 784/800
         # at TP4 and 1568/1600 at TP1/TP2 (no-MTP / MTP num_spec=3). Head
         # splits are per-rank TP1/TP2/TP4; the largest batch runs both
         # use_prefill_config variants.
-        pytest.param(1, 24, 2, 1600, True, 2, False, id="tp1_r1"),
-        pytest.param(16, 12, 1, 1600, True, 3, False, id="tp2_r16"),
-        pytest.param(32, 6, 1, 800, True, 5, False, id="tp4_r32"),
-        pytest.param(128, 24, 2, 1568, True, 7, False, id="tp1_r128"),
-        pytest.param(257, 6, 1, 800, True, 13, False, id="tp4_r257"),
-        pytest.param(513, 6, 1, 784, True, 17, False, id="tp4_r513"),
-        pytest.param(700, 6, 1, 800, True, 23, False, id="tp4_r700"),
-        pytest.param(1024, 24, 2, 1600, True, 33, False, id="tp1_r1024"),
-        pytest.param(2048, 24, 2, 1600, True, 63, False, id="tp1_r2048_prefill"),
-        pytest.param(2048, 24, 2, 1600, False, 63, False, id="tp1_r2048_uniform"),
+        pytest.param(1, 24, 2, 1600, True, 2, False, False, id="tp1_r1"),
+        pytest.param(16, 12, 1, 1600, True, 3, False, False, id="tp2_r16"),
+        pytest.param(32, 6, 1, 800, True, 5, False, False, id="tp4_r32"),
+        pytest.param(128, 24, 2, 1568, True, 7, False, False, id="tp1_r128"),
+        pytest.param(257, 6, 1, 800, True, 13, False, False, id="tp4_r257"),
+        pytest.param(513, 6, 1, 784, True, 17, False, False, id="tp4_r513"),
+        pytest.param(700, 6, 1, 800, True, 23, False, False, id="tp4_r700"),
+        pytest.param(1024, 24, 2, 1600, True, 33, False, False, id="tp1_r1024"),
+        pytest.param(2048, 24, 2, 1600, True, 63, False, False, id="tp1_r2048_prefill"),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, False, False, id="tp1_r2048_uniform"
+        ),
         # fp8_e4m3 K/V caches on the TP1 head split.
-        pytest.param(1, 24, 2, 1600, True, 2, True, id="tp1_r1_fp8"),
-        pytest.param(128, 24, 2, 1568, True, 7, True, id="tp1_r128_fp8"),
-        pytest.param(2048, 24, 2, 1600, True, 63, True, id="tp1_r2048_prefill_fp8"),
-        pytest.param(2048, 24, 2, 1600, False, 63, True, id="tp1_r2048_uniform_fp8"),
+        pytest.param(1, 24, 2, 1600, True, 2, True, False, id="tp1_r1_fp8"),
+        pytest.param(128, 24, 2, 1568, True, 7, True, False, id="tp1_r128_fp8"),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, True, False, id="tp1_r2048_prefill_fp8"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, False, 63, True, False, id="tp1_r2048_uniform_fp8"
+        ),
+        # The same prefill problems through the SM90 tile-union kernel, on the
+        # per-rank TP4 / TP2 / TP1 head splits and with both cache dtypes.
+        pytest.param(513, 6, 1, 784, True, 17, False, True, id="tp4_r513_tile_union"),
+        pytest.param(
+            1024, 12, 1, 1600, True, 33, False, True, id="tp2_r1024_tile_union"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, False, True, id="tp1_r2048_tile_union"
+        ),
+        pytest.param(
+            2048, 24, 2, 1600, True, 63, True, True, id="tp1_r2048_tile_union_fp8"
+        ),
+        pytest.param(8192, 6, 1, 784, True, 4, False, True, id="tp4_r8192_tile_union"),
     ],
 )
 def test_qsa_sparse_paged_attention_correctness(
@@ -1356,6 +1377,7 @@ def test_qsa_sparse_paged_attention_correctness(
     use_prefill_config: bool,
     num_requests: int,
     fp8: bool,
+    tile_union: bool,
 ) -> None:
     """QSA sparse paged attention matches the dense reference.
 
@@ -1363,6 +1385,9 @@ def test_qsa_sparse_paged_attention_correctness(
     the scales; the reference dequantizes the same cache with those scales, so
     both paths compare the production kernel against the reference on identical
     inputs. fp8=True additionally covers the host-side scale folding.
+    tile_union=True passes the request boundaries, so the SM90 tile-union
+    kernel serves the call; the selection's adjacent rows overlap by six of
+    eight blocks, as a prefill's do.
     """
     torch.manual_seed(2)
     # One QSA attention problem: bf16 Q and paged K/V, a packed selection with
@@ -1423,6 +1448,10 @@ def test_qsa_sparse_paged_attention_correctness(
     block_indices = (selected_pages * compressed_blocks_per_page + selected_offsets).to(
         torch.int32
     )
+    # Ascending, like the indexer's output for a fresh prefill: the expand
+    # kernel keeps the first `visible` blocks, which must then be the blocks
+    # before the row (the tile-union kernel drops entries past the row).
+    block_indices = block_indices.sort(dim=1).values
     rows_within_request = row_indices % rows_per_request
     query_positions = (
         context_lengths[token_to_req.long()]
@@ -1449,6 +1478,25 @@ def test_qsa_sparse_paged_attention_correctness(
     )
 
     scale = head_dim**-0.5
+    tile_union_kwargs = {}
+    if tile_union:
+        max_seq_len = int(context_lengths.max())
+        query_start_loc = torch.zeros(
+            num_requests + 1, device="cuda", dtype=torch.int32
+        )
+        query_start_loc[1:] = torch.cumsum(request_row_counts, 0, dtype=torch.int32)
+        qsa_tile_union.reserve_tile_union_scratch(
+            q.device,
+            max_tokens=num_rows,
+            max_requests=num_requests,
+            max_context_tokens=max_seq_len,
+            selection_width=selection_width,
+        )
+        tile_union_kwargs = {
+            "query_start_loc": query_start_loc,
+            "seq_lens": context_lengths,
+            "max_seq_len": max_seq_len,
+        }
 
     if fp8:
         # A fixed non-unit pair (k != v) exercises the host-side scale folding
@@ -1475,6 +1523,7 @@ def test_qsa_sparse_paged_attention_correctness(
         k_scale=k_scale,
         v_scale=v_scale,
         output_gate=output_gate,
+        **tile_union_kwargs,
     )
     expected = _qsa_sparse_paged_attention_reference(
         q,
@@ -1490,6 +1539,288 @@ def test_qsa_sparse_paged_attention_correctness(
     expected = expected * torch.sigmoid(output_gate)
 
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+    if tile_union:
+        # The compaction re-zeroes every bitmap word the scatter set, so a
+        # second call sees no key of the first.
+        again = torch.full_like(q, torch.nan)
+        qsa_ops.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config=use_prefill_config,
+            out=again,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            output_gate=output_gate,
+            **tile_union_kwargs,
+        )
+        torch.testing.assert_close(again, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+@pytest.mark.parametrize("num_requests", [75, 256])
+def test_qsa_tile_union_per_row_call_matches_reference(num_requests: int) -> None:
+    """Independent selections make the call per-row; both engines write every row.
+
+    Each request extends 8 rows over an 8192-token prefix and its rows select
+    blocks disjoint from their neighbours', so the wide-tile share sends the
+    call to the gated split-K kernel (4 splits below 2048 rows, 1 above). Two
+    tiny requests (2 and 3 tokens) and one with a 7-token prefix cover the
+    causal tail and the last block's window shift.
+    """
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    head_dim = 256
+    page_size = 784
+    rows_per_request = 8
+    prefix = 8192
+    block_topk = 512
+    selection_width = block_topk * 4 + 3
+    row_counts = torch.full((num_requests,), rows_per_request, dtype=torch.int64)
+    row_counts[:3] = torch.tensor([5, 2, 3])
+    context_lengths = torch.full((num_requests,), prefix + rows_per_request)
+    context_lengths[:3] = torch.tensor([12, 2, 3])
+    num_rows = int(row_counts.sum())
+    query_start_loc = torch.zeros(num_requests + 1, dtype=torch.int32, device=device)
+    query_start_loc[1:] = torch.cumsum(row_counts, 0).to(torch.int32)
+    seq_lens = context_lengths.to(torch.int32).to(device)
+    token_to_req = torch.repeat_interleave(
+        torch.arange(num_requests, device=device, dtype=torch.int32),
+        row_counts.to(device).to(torch.int32),
+    )
+    pages_per_request = prefix // page_size + 1
+    num_cache_blocks = num_requests * pages_per_request
+    block_table = (
+        torch.randperm(num_cache_blocks, device=device)
+        .reshape(num_requests, pages_per_request)
+        .to(torch.int32)
+    )
+    q = torch.randn(num_rows, 6, head_dim, device=device, dtype=torch.bfloat16)
+    output_gate = torch.randn_like(q)
+    kv_cache = torch.randn(
+        num_cache_blocks, page_size, 1, 2 * head_dim, device=device
+    ).to(torch.bfloat16)
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+
+    # Row j selects blocks 0-2 (the only complete blocks a short prefix makes
+    # visible) and a 509-block window that moves 512 blocks per row.
+    request_of_row = token_to_req.long()
+    rows_within_request = (
+        torch.arange(num_rows, device=device) - query_start_loc[request_of_row].long()
+    )
+    window_start = (rows_within_request * 512) % 1536
+    blocks = (
+        torch.cat(
+            [
+                torch.zeros(num_rows, 3, device=device, dtype=torch.int64),
+                window_start[:, None] + torch.arange(509, device=device)[None, :],
+            ],
+            dim=1,
+        )
+        .sort(dim=1)
+        .values
+    )
+    query_positions = (
+        seq_lens[request_of_row].long()
+        - (
+            query_start_loc[request_of_row + 1].long()
+            - query_start_loc[request_of_row].long()
+        )
+        + rows_within_request
+    )
+    visible_blocks = torch.minimum(
+        (query_positions + 1) // 4, seq_lens[request_of_row].long() // 4
+    ).to(torch.int32)
+    logical_indices = torch.empty(
+        (num_rows, selection_width + 1), device=device, dtype=torch.int32
+    )
+    qsa_indexer_ops.expand_qsa_block_indices(
+        blocks.to(torch.int32),
+        query_positions,
+        visible_blocks,
+        4,
+        block_topk * 4,
+        logical_indices,
+    )
+    max_seq_len = int(context_lengths.max())
+    qsa_tile_union.reserve_tile_union_scratch(
+        device,
+        max_tokens=num_rows,
+        max_requests=num_requests,
+        max_context_tokens=max_seq_len,
+        selection_width=selection_width,
+    )
+    actual = torch.full_like(q, torch.nan)
+    qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config=True,
+        out=actual,
+        output_gate=output_gate,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        max_seq_len=max_seq_len,
+    )
+    scratch = qsa_tile_union._SCRATCH[device.index]
+    torch.accelerator.synchronize()
+    # The call took the per-row engine: at least half its tiles are wide.
+    assert int(scratch.counter[0]) * 2 >= int(scratch.counter[1])
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices[:, :selection_width],
+        block_table,
+        token_to_req,
+        head_dim**-0.5,
+    ) * torch.sigmoid(output_gate)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@create_new_process_for_each_test("spawn")
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+def test_qsa_tile_union_warmup_covers_every_call() -> None:
+    """Union calls of both launch shapes and per-row calls compile nothing."""
+    from vllm.triton_utils import triton
+
+    torch.manual_seed(5)
+    device = torch.device("cuda")
+    head_dim = 256
+    page_size = 784
+    selection_width = 2051
+    block_topk = 512
+    num_requests = 40
+    rows_per_request = 64
+    num_rows = num_requests * rows_per_request
+    pages_per_request = 12
+    num_cache_blocks = num_requests * pages_per_request
+    context = pages_per_request * page_size - 1
+    kv_cache = torch.randn(
+        num_cache_blocks, page_size, 1, 2 * head_dim, device=device
+    ).to(torch.bfloat16)
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    block_table = (
+        torch.randperm(num_cache_blocks, device=device)
+        .reshape(num_requests, pages_per_request)
+        .to(torch.int32)
+    )
+    q = torch.randn(num_rows, 6, head_dim, device=device, dtype=torch.bfloat16)
+    output_gate = torch.randn_like(q)
+    query_start_loc = torch.arange(
+        0, num_rows + 1, rows_per_request, device=device, dtype=torch.int32
+    )
+    seq_lens = torch.full((num_requests,), context, device=device, dtype=torch.int32)
+    token_to_req = torch.repeat_interleave(
+        torch.arange(num_requests, device=device, dtype=torch.int32), rows_per_request
+    )
+    rows_within_request = torch.arange(num_rows, device=device) % rows_per_request
+    query_positions = context - rows_per_request + rows_within_request
+    visible_blocks = torch.minimum(
+        (query_positions + 1) // 4, torch.full_like(query_positions, context) // 4
+    ).to(torch.int32)
+    logical_indices = torch.empty(
+        (num_rows, selection_width + 1), device=device, dtype=torch.int32
+    )
+
+    def selection(disjoint: bool) -> torch.Tensor:
+        # Overlapping rows select blocks j .. j + 511 (a union call); disjoint
+        # rows take one of four 512-block windows by their row (a per-row call).
+        offsets = torch.arange(block_topk, device=device)[None, :]
+        if disjoint:
+            blocks = (rows_within_request % 4)[:, None] * block_topk + offsets
+        else:
+            blocks = (rows_within_request[:, None] + offsets) % (context // 4)
+        qsa_indexer_ops.expand_qsa_block_indices(
+            blocks.sort(dim=1).values.to(torch.int32),
+            query_positions,
+            visible_blocks,
+            4,
+            block_topk * 4,
+            logical_indices,
+        )
+        return logical_indices
+
+    qsa_tile_union.reserve_tile_union_scratch(
+        device,
+        max_tokens=num_rows,
+        max_requests=num_requests,
+        max_context_tokens=context,
+        selection_width=selection_width,
+    )
+    qsa_ops.warmup_qsa_sparse_paged_attention(
+        kv_cache.transpose(1, 2),
+        block_table,
+        num_query_heads=6,
+        selection_width=selection_width,
+        union_gate=True,
+    )
+    qsa_tile_union.warmup_qsa_tile_union(
+        kv_cache.transpose(1, 2),
+        block_table,
+        num_query_heads=6,
+        selection_width=selection_width,
+    )
+
+    def fail_compile(**kwargs):
+        pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
+
+    scratch = qsa_tile_union._SCRATCH[device.index]
+    # (rows, disjoint): union calls with few tiles, with many tiles below the
+    # side-stream row count and above it, then per-row calls at 4 splits and
+    # at 1 split.
+    cases = [
+        (576, False),
+        (1024, False),
+        (num_rows, False),
+        (1024, True),
+        (num_rows, True),
+    ]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
+        for rows, disjoint in cases:
+            indices = selection(disjoint)
+            requests = rows // rows_per_request
+            actual = qsa_ops.qsa_sparse_paged_attention(
+                q[:rows],
+                k_cache,
+                v_cache,
+                indices[:rows],
+                block_table,
+                token_to_req[:rows],
+                use_prefill_config=True,
+                output_gate=output_gate[:rows],
+                query_start_loc=query_start_loc[: requests + 1],
+                seq_lens=seq_lens[:requests],
+                max_seq_len=context,
+            )
+            torch.accelerator.synchronize()
+            wide = int(scratch.counter[0]) * 2 >= int(scratch.counter[1])
+            assert wide == disjoint, (rows, disjoint, wide)
+            expected = _qsa_sparse_paged_attention_reference(
+                q[:rows],
+                k_cache,
+                v_cache,
+                indices[:rows, :selection_width],
+                block_table,
+                token_to_req[:rows],
+                head_dim**-0.5,
+            ) * torch.sigmoid(output_gate[:rows])
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
 @requires_qsa_kernels

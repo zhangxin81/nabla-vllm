@@ -97,21 +97,38 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         warmup_deepgemm_prefill(k_cache, indexer.index_n_heads)
 
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        _is_sm90,
         warmup_qsa_sparse_paged_attention,
     )
 
     kv_cache = owner.kv_cache
     assert kv_cache.numel()
+    tile_union = owner.index_group is None and _is_sm90()
     attention_profiles = warmup_qsa_sparse_paged_attention(
         kv_cache,
         block_table_for(owner.layer_name),
         num_query_heads=owner.num_heads,
         selection_width=indexer.output_width,
+        union_gate=tile_union,
     )
     logger.info(
         "Warmed up Qwen4Exp QSA sparse attention kernels: %s.",
         attention_profiles,
     )
+    if tile_union:
+        from vllm.models.qwen4_exp.nvidia.ops.qsa_tile_union import (
+            warmup_qsa_tile_union,
+        )
+
+        logger.info(
+            "Warmed up Qwen4Exp QSA tile-union kernels: %d variants.",
+            warmup_qsa_tile_union(
+                kv_cache,
+                block_table_for(owner.layer_name),
+                num_query_heads=owner.num_heads,
+                selection_width=indexer.output_width,
+            ),
+        )
     if owner.index_group is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
             owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
