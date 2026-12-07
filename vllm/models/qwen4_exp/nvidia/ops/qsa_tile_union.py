@@ -89,6 +89,9 @@ def reserve_tile_union_scratch(
     kernel.
     """
     device = torch.device(device)
+    if device.index is None:
+        # `tile_union_eligible` looks the buffers up by `q.device.index`.
+        device = torch.device("cuda", torch.accelerator.current_device_index())
     max_context_tokens = min(max_context_tokens, MAX_CONTEXT_TOKENS)
     cached = _SCRATCH.get(device.index)
     if (
