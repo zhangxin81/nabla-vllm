@@ -1790,10 +1790,12 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
         (1024, True),
         (num_rows, True),
     ]
+    # The selections are built before the hook: the indexer's expansion
+    # kernel is not under test and may still compile.
+    selections = [selection(disjoint).clone() for _, disjoint in cases]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(triton.knobs.runtime, "jit_post_compile_hook", fail_compile)
-        for rows, disjoint in cases:
-            indices = selection(disjoint)
+        for (rows, disjoint), indices in zip(cases, selections, strict=True):
             requests = rows // rows_per_request
             actual = qsa_ops.qsa_sparse_paged_attention(
                 q[:rows],
