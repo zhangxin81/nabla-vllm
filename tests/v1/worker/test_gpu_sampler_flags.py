@@ -72,15 +72,31 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(
     tmp_path, scale, draft_temperatures, reused_draft_temperatures
 ):
     """Scaling changes only draft temperatures, including when a slot is reused."""
-    from transformers import LlamaConfig
+    from transformers import Qwen4ExpConfig
 
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"],
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        vocab_size=128,
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=24,
         num_key_value_heads=2,
+        head_dim=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        layer_types=["linear_attention", "indexed_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        output_gate_type="sigmoid",
+        indexer_n_heads=8,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        hc_lowrank=28,
+        mtp_num_hidden_layers=1,
     ).save_pretrained(tmp_path)
     target = ModelConfig(
         model=str(tmp_path),
@@ -89,7 +105,7 @@ def test_draft_temperature_scale_preserves_target_and_reused_slots(
         max_model_len=128,
     )
     spec = SpeculativeConfig(
-        method="draft_model",
+        method="mtp",
         model=str(tmp_path),
         num_speculative_tokens=1,
         target_model_config=target,
