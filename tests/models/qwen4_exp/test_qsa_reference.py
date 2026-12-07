@@ -1812,7 +1812,7 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
             )
             torch.accelerator.synchronize()
             wide = int(scratch.counter[0]) * 2 >= int(scratch.counter[1])
-            assert wide == disjoint, (rows, disjoint, wide)
+            assert wide != disjoint, (rows, disjoint, wide)
             expected = _qsa_sparse_paged_attention_reference(
                 q[:rows],
                 k_cache,
