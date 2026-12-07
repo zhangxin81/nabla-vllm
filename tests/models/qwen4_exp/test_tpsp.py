@@ -452,7 +452,7 @@ def _observed_hc_layout(model) -> list[tuple[int, int]]:
 )
 @pytest.mark.usefixtures("enable_pickle")
 @multi_gpu_test(num_gpus=4)
-def test_hc_sp_small_batch_serving(vllm_runner) -> None:
+def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
     """Real weights preserve generation and prefix reuse across HC layouts."""
     model = maybe_model_redirect("Qwen/Qwen3.8-Flash-Next-FP8")
     prompt = (
@@ -463,7 +463,7 @@ def test_hc_sp_small_batch_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    for fallback in (True, False):
+    for min_tokens in (4, 0):
         with vllm_runner(
             model,
             tensor_parallel_size=4,
@@ -477,7 +477,7 @@ def test_hc_sp_small_batch_serving(vllm_runner) -> None:
             enable_chunked_prefill=True,
             enable_prefix_caching=True,
             enable_hc_sp=True,
-            additional_config={"hc_sp_small_batch_fallback": fallback},
+            additional_config={"hc_sp_min_tokens": min_tokens},
             enforce_eager=True,
         ) as runner:
             runner.apply_model(_observe_hc_layout)
@@ -497,9 +497,68 @@ def test_hc_sp_small_batch_serving(vllm_runner) -> None:
             layouts = runner.apply_model(_observed_hc_layout)
             assert len(layouts) == 4
             for rows in layouts:
-                assert (2, 2 if fallback else 1) in rows
+                assert (2, 2 if min_tokens else 1) in rows
                 assert (4, 1) in rows
                 assert any(tokens > 4 for tokens, _ in rows)
+            outputs.append(runs)
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="adaptive_hc_sp",
+        name_1="static_hc_sp",
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(90),
+    reason="HC-SP small-batch fallback requires SM90",
+)
+@pytest.mark.usefixtures("enable_pickle")
+@multi_gpu_test(num_gpus=4)
+def test_hc_sp_min_tokens_mtp_serving(vllm_runner) -> None:
+    """Draft steps stay replicated while verify steps shard, under torch.compile."""
+    model = maybe_model_redirect("Qwen/Qwen3.8-Flash-Next-FP8")
+    prompt = (
+        "The following sentence is context. " * 256
+        + "Question: What is 17 plus 23? Answer:"
+    )
+    params = SamplingParams(
+        temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
+    )
+    outputs: list[list[TokensTextLogprobs]] = []
+    for min_tokens in (128, 0):
+        with vllm_runner(
+            model,
+            tensor_parallel_size=4,
+            enable_expert_parallel=True,
+            distributed_executor_backend="mp",
+            max_model_len=4096,
+            max_num_seqs=32,
+            max_num_batched_tokens=8192,
+            block_size=None,
+            kv_cache_memory_bytes=8 << 30,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enable_hc_sp=True,
+            additional_config={"hc_sp_min_tokens": min_tokens},
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 4,
+            },
+        ) as runner:
+            # 32 requests put 160 tokens in a verify step (sharded) and 32 in
+            # each draft step (replicated); 4 requests keep both replicated.
+            runs: list[TokensTextLogprobs] = []
+            for count in (32, 4):
+                responses = runner.llm.generate(
+                    [prompt] * count, params, use_tqdm=False
+                )
+                runs.extend(
+                    (list(out.token_ids), out.text, out.logprobs)
+                    for response in responses
+                    for out in response.outputs
+                )
             outputs.append(runs)
     check_logprobs_close(
         outputs_0_lst=outputs[0],

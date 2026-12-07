@@ -59,6 +59,7 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    get_hc_sp_min_tokens,
     get_qsa_topk_buffer_width,
 )
 
@@ -192,6 +193,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers
@@ -342,7 +344,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
-        if self.use_hc_sequence_parallel:
+        use_hc_sp = self.use_hc_sequence_parallel and (
+            full_num_tokens >= self.hc_sp_min_tokens
+        )
+        if use_hc_sp:
             if (
                 self.use_sequence_parallel
                 and envs.VLLM_MOE_SKIP_PADDING
@@ -364,6 +369,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             input_ids=None,
             query_start_loc=None,
             ngram_context=None,
+            use_hc_sp=use_hc_sp,
         )
 
         # Finalize. Keep both:
@@ -375,7 +381,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states, block_output, injection
             )
         )
-        if self.use_hc_sequence_parallel:
+        if use_hc_sp:
             # Gather both outputs together, then restore their contiguous layouts.
             packed_hidden_states = torch.cat(
                 [sample_hidden_states, multi_hidden], dim=-1

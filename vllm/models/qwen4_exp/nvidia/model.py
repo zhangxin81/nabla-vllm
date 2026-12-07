@@ -444,6 +444,43 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    """Per-forward token count from which HC-SP shards the token rows.
+
+    Forwards with fewer tokens keep the rows replicated and all-reduce the
+    attention and MoE outputs instead. The default of `0` keeps every forward
+    on the SP path.
+    """
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or "hc_sp_min_tokens" not in extra:
+        return 0
+    parallel = vllm_config.parallel_config
+    if (
+        not is_hc_sequence_parallel_enabled(vllm_config)
+        or parallel.use_sequence_parallel_moe
+        or parallel.data_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or parallel.decode_context_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
+        or parallel.nnodes != 1
+        or vllm_config.lora_config is not None
+        or vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
+        or not current_platform.is_device_capability_family(90)
+    ):
+        raise ValueError(
+            "hc_sp_min_tokens requires single-node SM90, HC-SP, DP1/PP1, "
+            "no CP/LoRA/native MegaMoE, and no MoE sequence parallelism"
+        )
+    min_tokens = extra["hc_sp_min_tokens"]
+    if (
+        not isinstance(min_tokens, int)
+        or isinstance(min_tokens, bool)
+        or min_tokens < 0
+    ):
+        raise ValueError("hc_sp_min_tokens must be a non-negative integer")
+    return min_tokens
+
+
 class Qwen4ExpModel(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
@@ -459,34 +496,7 @@ class Qwen4ExpModel(nn.Module):
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
-        self.hc_sp_min_tokens = 0
-        extra = vllm_config.additional_config
-        small_batch_fallback = isinstance(extra, dict) and extra.get(
-            "hc_sp_small_batch_fallback", False
-        )
-        if small_batch_fallback:
-            parallel = vllm_config.parallel_config
-            if (
-                not self.use_hc_sequence_parallel
-                or self.use_sequence_parallel
-                or parallel.data_parallel_size != 1
-                or parallel.pipeline_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.nnodes != 1
-                or parallel.tensor_parallel_size > torch.accelerator.device_count()
-                or vllm_config.speculative_config is not None
-                or vllm_config.lora_config is not None
-                or vllm_config.compilation_config.mode != CompilationMode.NONE
-                or vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
-                or not current_platform.is_device_capability_family(90)
-            ):
-                raise ValueError(
-                    "Experimental HC-SP fallback requires single-node SM90, "
-                    "HC-SP, DP1/PP1, "
-                    "no CP/MTP/LoRA/native MegaMoE, and no torch.compile"
-                )
-            self.hc_sp_min_tokens = parallel.tensor_parallel_size
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
         self.vocab_size = config.vocab_size
         self._qsa_layer_ids = frozenset(
             layer_idx
