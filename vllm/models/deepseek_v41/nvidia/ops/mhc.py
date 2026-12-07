@@ -527,21 +527,28 @@ def mhc_pre_delayed_overlap(
     return outputs
 
 
-def mhc_boundary_weight(
-    hidden_size: int, hc_mult: int, device: torch.device
-) -> torch.Tensor | None:
-    """An empty `prepare_boundary_weight` buffer, or None where the CuTe DSL mHC
-    boundary (`mhc_boundary.py`) cannot run: SM100, or SM90 above the rows of the
-    SM80 kernels (`SM90_MHC_MAX_TOKENS`)."""
+def supports_mhc_boundary(hidden_size: int, hc_mult: int) -> bool:
+    """Whether the CuTe DSL mHC boundary (`mhc_boundary.py`) can run: SM100, or
+    SM90 above the rows of the SM80 kernels (`SM90_MHC_MAX_TOKENS`)."""
     if not has_cutedsl() or not (
         current_platform.is_device_capability_family(100)
         or current_platform.is_device_capability(90)
     ):
-        return None
-    from .mhc_boundary import MhcBoundaryKernel, boundary_weight_shape
+        return False
+    from .mhc_boundary import MhcBoundaryKernel
 
-    if not MhcBoundaryKernel.supports(hidden_size, hc_mult):
+    return MhcBoundaryKernel.supports(hidden_size, hc_mult)
+
+
+def mhc_boundary_weight(
+    hidden_size: int, hc_mult: int, device: torch.device
+) -> torch.Tensor | None:
+    """An empty `prepare_boundary_weight` buffer, or None where the CuTe DSL mHC
+    boundary (`mhc_boundary.py`) cannot run."""
+    if not supports_mhc_boundary(hidden_size, hc_mult):
         return None
+    from .mhc_boundary import boundary_weight_shape
+
     return torch.empty(
         boundary_weight_shape(hidden_size), dtype=torch.int32, device=device
     )
