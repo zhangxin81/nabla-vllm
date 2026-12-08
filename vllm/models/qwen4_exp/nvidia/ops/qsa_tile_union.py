@@ -398,8 +398,10 @@ def _union_step(
     g,
     PAGE: tl.constexpr,
 ):
-    # K / V element offsets and membership words of union tokens e (past the
-    # union: position 0, no member).
+    # K / V element offsets and membership words of union tokens e. Entries
+    # past the union have no member, but their values still enter the dot
+    # product as 0 * value, so they read the request's first token: the null
+    # block they would otherwise address is not guaranteed to be finite.
     e_ok = e < n_tok
     base = tl.load(uid_ptr + ub + (e >> 2), mask=e_ok, other=0)
     mem = tl.load(umask_ptr + ub + (e >> 2), mask=e_ok, other=0)
@@ -408,6 +410,9 @@ def _union_step(
         block_table_ptr + b * stride_table_req + pos // PAGE, mask=e_ok, other=0
     ).to(tl.int64)
     offset = (pos % PAGE).to(tl.int64)
+    first_page = tl.load(block_table_ptr + b * stride_table_req).to(tl.int64)
+    page = tl.where(e_ok, page, first_page)
+    offset = tl.where(e_ok, offset, offset * 0)
     k_off = page * stride_k_block + offset * stride_k_token + g * stride_k_head
     v_off = page * stride_v_block + offset * stride_v_token + g * stride_v_head
     return k_off, v_off, mem
@@ -514,7 +519,9 @@ def _attn_kernel(
             tl.load(k_cache_ptr + k_off[:, None] + offs_d[None, :])
         ).to(q.dtype)
         values = _maybe_dequant(tl.load(v_cache_ptr + v_off[:, None] + offs_d[None, :]))
-        s = tl.dot(q, tl.trans(keys))
+        # Scale before masking: -inf times a non-positive scale is NaN or
+        # +inf, and the running max is only the max for a positive scale.
+        s = tl.dot(q, tl.trans(keys)) * qk_scale
         memc = mem >> (offs_n & 3)
         sel = ((memc[None, :] >> tsh[:, None]) & 1) != 0
         sel = sel & tok_ok[:, None]
@@ -522,12 +529,12 @@ def _attn_kernel(
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         # Lazy rescale: the running max moves only when some row grew by more
         # than LAZY (log2 units), so p <= 2^LAZY.
-        if tl.max(m_new - m_i, axis=0) * qk_scale > LAZY:
-            alpha = tl.exp2((m_i - m_new) * qk_scale)
+        if tl.max(m_new - m_i, axis=0) > LAZY:
+            alpha = tl.exp2(m_i - m_new)
             l_i = l_i * alpha
             acc = acc * alpha[:, None]
             m_i = m_new
-        p = tl.exp2(s * qk_scale - (m_i * qk_scale)[:, None])
+        p = tl.exp2(s - m_i[:, None])
         l_i = l_i + tl.sum(p, axis=1)
         acc = tl.dot(p.to(values.dtype), values, acc)
     l_safe = tl.where(l_i > 0, l_i, 1.0)
