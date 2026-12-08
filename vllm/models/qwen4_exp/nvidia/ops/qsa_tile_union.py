@@ -47,10 +47,11 @@ COMPACT_FEW = (4096, 8)  # fewer tiles: a shorter serial scan per tile
 # their blocks is wide; real prefill indices leave fewer than 3% of the tiles
 # wide, independent random selections most of them.
 WIDE_OVERLAP_INV = 7
-# H100 A/B against the per-row split-K kernel on the TP4 split (6 query heads
-# per KV head), timed eagerly: below these row counts the union engine's few
-# tiles leave SMs idle, and its launch overhead outweighs the gain.
-MIN_ROWS = {torch.bfloat16: 3072, torch.float8_e4m3fn: 4096}
+# Whole-step H100 A/B on the TP4 split (6 query heads per KV head), eager: an
+# eager prefill step is host-bound below about 5K rows, where the union
+# engine's extra launches cost more wall time than its GPU saving returns.
+# From these row counts the step is GPU-bound and the saving reaches the wall.
+MIN_ROWS = {torch.bfloat16: 5120, torch.float8_e4m3fn: 6144}
 # A tile's union grows with the positions of its rows (about 2.5x a row's
 # blocks at 16k tokens). Past these block counts the per-row kernel, which
 # reads each row's blocks once, is the faster one; its crossover is lower on

@@ -2142,10 +2142,10 @@ def test_qsa_tile_union_falls_back_per_tile(
 @pytest.mark.parametrize(
     ("num_rows", "max_seq_len", "cache_dtype", "num_query_heads", "expected"),
     [
-        pytest.param(4095, 8192, torch.float8_e4m3fn, 6, False, id="fp8_below_rows"),
-        pytest.param(4096, 8192, torch.float8_e4m3fn, 6, True, id="fp8_at_rows"),
-        pytest.param(3071, 8192, torch.bfloat16, 6, False, id="bf16_below_rows"),
-        pytest.param(3072, 8192, torch.bfloat16, 6, True, id="bf16_at_rows"),
+        pytest.param(6143, 8192, torch.float8_e4m3fn, 6, False, id="fp8_below_rows"),
+        pytest.param(6144, 8192, torch.float8_e4m3fn, 6, True, id="fp8_at_rows"),
+        pytest.param(5119, 8192, torch.bfloat16, 6, False, id="bf16_below_rows"),
+        pytest.param(5120, 8192, torch.bfloat16, 6, True, id="bf16_at_rows"),
         pytest.param(8192, 16384, torch.float8_e4m3fn, 6, True, id="long_context"),
         pytest.param(8192, 8192, torch.float8_e4m3fn, 12, False, id="heads_12"),
         pytest.param(8192, 8192, torch.float8_e4m3fn, 8, True, id="heads_8"),
