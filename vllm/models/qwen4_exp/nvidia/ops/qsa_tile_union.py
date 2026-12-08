@@ -777,6 +777,8 @@ def warmup_qsa_tile_union(
     )
     i32 = lambda: TritonWarmupTensor(torch.int32)  # noqa: E731
     bf16 = lambda: TritonWarmupTensor(torch.bfloat16)  # noqa: E731
+    # The runtime row modes are `counter[2:]`: 8 bytes past a 16-byte boundary.
+    row_mode = lambda: TritonWarmupTensor(torch.int32, aligned=False)  # noqa: E731
     row_stride = num_query_heads * head_dim
     nb = cdiv(MAX_CONTEXT_TOKENS, BLK)
     ucap = min(nb, G * selection_width)
@@ -826,7 +828,7 @@ def warmup_qsa_tile_union(
             i32(),
             i32(),
             i32(),
-            i32(),
+            row_mode(),
             i32(),
             bf16(),
             i32(),

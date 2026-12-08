@@ -2054,7 +2054,9 @@ def test_qsa_tile_union_falls_back_per_tile(
     pages = context // page_size + 1
     q = torch.randn(num_rows, 6, head_dim, device=device, dtype=torch.bfloat16)
     output_gate = torch.randn_like(q)
-    kv_cache = torch.randn(pages + 1, page_size, 1, 2 * head_dim, device=device)
+    kv_cache = torch.randn(
+        pages + 1, page_size, 1, 2 * head_dim, device=device, dtype=torch.bfloat16
+    )
     k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
     if cache_dtype == torch.float8_e4m3fn:
         k_scale, v_scale = 0.5, 2.0

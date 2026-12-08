@@ -1047,8 +1047,10 @@ def warmup_qsa_sparse_paged_attention(
     num_cache_blocks = kv_cache.shape[0]
 
     warmed: list[tuple[int | str, ...]] = []
-    row_mode_ptr = TritonWarmupTensor(torch.int32)
     for gated in (False, True) if union_row_mode else (False,):
+        # An ungated call passes `token_to_req` here; a gated one passes the
+        # tile-union scratch's `counter[2:]`, 8 bytes past a 16-byte boundary.
+        row_mode_ptr = TritonWarmupTensor(torch.int32, aligned=not gated)
         for block_n, warps, num_tiles, num_splits in sorted(profiles):
             if num_splits == 1:
                 partial_output_ptr = output_ptr
