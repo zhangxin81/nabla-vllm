@@ -446,8 +446,9 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 
 # Below this many tokens per forward, sharding the HC rows saves less than
 # the all-gather / reduce-scatter pair costs (H100, TP4: +7.7% on a 5-token
-# verify step, -2.0% on 20 tokens).
-HC_SP_MIN_TOKENS = 16
+# and +8.0% on a 10-token verify step, -1.7% on 20 tokens; +1.6% on a
+# 16-token decode step, -3.0% on 20 tokens).
+HC_SP_MIN_TOKENS = 20
 
 
 def hc_sp_min_tokens_supported(vllm_config: VllmConfig) -> bool:

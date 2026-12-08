@@ -256,7 +256,7 @@ per-layer embedding (PLE) computation across TP ranks. Each rank then runs
 those kernels on its share of the token rows, and the per-layer TP all-reduce
 becomes an all-gather before attention and a reduce-scatter after it. The
 gather and scatter cost more than the sharded kernels save when a forward
-carries few tokens, so a forward with fewer than 16 tokens keeps the HC rows
+carries few tokens, so a forward with fewer than 20 tokens keeps the HC rows
 replicated and all-reduces the attention and MoE outputs instead.
 
 On 4×H100 at TP4 with MTP (4 draft tokens) and FP8 KV, one model step takes
@@ -265,14 +265,18 @@ this long with `--enable-hc-sp`, relative to a run without it:
 | Forward | Tokens | Step time |
 | --- | --- | --- |
 | Verify, 1 request | 5 | unchanged (sharded: +7.7%) |
-| Verify, 4 requests | 20 | −2.0% |
-| Verify, 8 requests | 40 | −2.9% |
+| Verify, 2 requests | 10 | unchanged (sharded: +8.0%) |
+| Verify, 4 requests | 20 | −1.7% |
+| Verify, 8 requests | 40 | −2.8% |
 | Verify, 16 requests | 80 | +0.5% |
 | Verify, 32 requests | 160 | −1.0% |
 | Verify, 64 requests | 320 | −1.1% |
 | 4K prefill + 64 verify requests | 4416 | −8.8% |
 | 2K prefill chunk | 2048 | −10.8% |
 | 8K prefill | 8192 | −10.8% |
+
+Without MTP, a decode step for 16 requests (16 tokens) is also unchanged
+(sharded: +1.6%), and a decode step for 20 requests (20 tokens) is −3.0%.
 
 The 80-token step is the one dip: with 20 rows per rank, the HC down
 projection takes the small-M kernel, which is slower there than the GEMM on
