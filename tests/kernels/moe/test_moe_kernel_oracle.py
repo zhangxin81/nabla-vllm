@@ -507,7 +507,7 @@ def test_fp8_aiter_env_selection(
         ),
         pytest.param(
             (256, 2048, 7168, 8),
-            8,
+            1,
             8,
             Fp8MoeBackend.FLASHINFER_CUTLASS,
             id="deepseek-ep8",
