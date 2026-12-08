@@ -259,6 +259,16 @@ gather and scatter cost more than the sharded kernels save when a forward
 carries few tokens, so a forward with fewer than 20 tokens keeps the HC rows
 replicated and all-reduces the attention and MoE outputs instead.
 
+An eager forward has a second limit. Below about 6K tokens it is bound by its
+host launches (about 147 ms per target forward on H100 at TP4): the GPU time
+the sharded kernels save does not reach the step time, while their extra
+launches do. Such a forward keeps the rows replicated as well. A forward
+replayed from a CUDA graph is not host-bound and shards from 20 tokens. With
+the default CUDA graph settings on H100, batches of up to 1024 tokens are
+replayed from a CUDA graph and larger batches run eagerly, so in serving the
+rows are sharded for decode and verify steps and for prefill batches of at
+least 6144 tokens.
+
 On 4×H100 at TP4 with MTP (4 draft tokens) and FP8 KV, one model step takes
 this long with `--enable-hc-sp`, relative to a run without it:
 
@@ -271,8 +281,6 @@ this long with `--enable-hc-sp`, relative to a run without it:
 | Verify, 16 requests | 80 | +0.5% |
 | Verify, 32 requests | 160 | −1.0% |
 | Verify, 64 requests | 320 | −1.1% |
-| 4K prefill + 64 verify requests | 4416 | −8.8% |
-| 2K prefill chunk | 2048 | −10.8% |
 | 8K prefill | 8192 | −10.8% |
 
 Without MTP, a decode step for 16 requests (16 tokens) is also unchanged
@@ -282,13 +290,14 @@ The 80-token step is the one dip: with 20 rows per rank, the HC down
 projection takes the small-M kernel, which is slower there than the GEMM on
 80 replicated rows.
 
-The threshold applies to the padded token count of each forward, so request
+The thresholds apply to the padded token count of each forward, so request
 concurrency or input length alone does not determine the path, and CUDA graph
-padding can move a batch above it. KV and recurrent cache ownership are
+padding can move a batch above them. KV and recurrent cache ownership are
 unchanged across layouts.
 
-To change the threshold, set `hc_sp_min_tokens`, an integer field in
-`--additional-config`. `0` shards every forward:
+To change the token threshold, set `hc_sp_min_tokens`, an integer field in
+`--additional-config`. `0` shards every forward, including the small eager
+ones:
 
 ```bash
 vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
@@ -304,8 +313,13 @@ MoE sequence parallelism, no LoRA, a MoE backend other than
 explicit `hc_sp_min_tokens` that conflicts with these requirements fails
 during model construction.
 
-The threshold was measured on H100; benchmark the intended workload before
-relying on it for another GPU or TP size.
+`vllm bench forward` and `--enforce-eager` run without the engine's CUDA
+graphs, so every forward there follows the eager rule; pass
+`--additional-config '{"hc_sp_min_tokens": 0}'` to measure the sharded kernels
+on small batches.
+
+Both thresholds were measured on H100; benchmark the intended workload before
+relying on them for another GPU or TP size.
 
 ### Pipeline Parallelism (PP)
 

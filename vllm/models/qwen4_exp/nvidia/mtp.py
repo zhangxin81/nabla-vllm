@@ -59,8 +59,10 @@ from .model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
+    get_hc_sp_graph_tokens,
     get_hc_sp_min_tokens,
     get_qsa_topk_buffer_width,
+    hc_sp_shards_rows,
 )
 
 
@@ -194,6 +196,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
         self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
+        self.hc_sp_graph_tokens = get_hc_sp_graph_tokens(vllm_config)
         self.vocab_size = config.vocab_size
 
         self.mtp_start_layer_idx = config.num_hidden_layers
@@ -344,8 +347,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 
         current_step_idx = spec_step_idx % self.num_mtp_layers
         full_num_tokens = positions.shape[-1]
-        use_hc_sp = self.use_hc_sequence_parallel and (
-            full_num_tokens >= self.hc_sp_min_tokens
+        use_hc_sp = self.use_hc_sequence_parallel and hc_sp_shards_rows(
+            full_num_tokens, self.hc_sp_min_tokens, self.hc_sp_graph_tokens
         )
         if use_hc_sp:
             if (

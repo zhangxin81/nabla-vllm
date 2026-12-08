@@ -477,6 +477,11 @@ def _observed_hc_layout(model) -> list[tuple[int, int]]:
     return _hc_layout_rows
 
 
+def _shard_small_eager_forwards() -> None:
+    """Let the eager prefill of the test reach the eager row count."""
+    qwen4_model.HC_SP_EAGER_MIN_TOKENS = 16
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not current_platform.is_device_capability_family(90),
@@ -495,11 +500,12 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    # (threshold, or None for the default; forwards below it stay replicated)
-    for min_tokens, replicated_below in (
-        (4, 4),
-        (0, 0),
-        (None, qwen4_model.HC_SP_MIN_TOKENS),
+    # (threshold, or None for the default; forwards below it stay replicated;
+    # the eager row count, or None for the default)
+    for min_tokens, replicated_below, eager_min in (
+        (4, 4, 16),
+        (0, 0, None),
+        (None, qwen4_model.HC_SP_MIN_TOKENS, None),
     ):
         with vllm_runner(
             model,
@@ -507,7 +513,6 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             enable_expert_parallel=True,
             distributed_executor_backend="mp",
             max_model_len=4096,
-            max_num_seqs=4,
             max_num_batched_tokens=8192,
             block_size=None,
             kv_cache_memory_bytes=2 << 30,
@@ -520,6 +525,8 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             language_model_only=True,
             enforce_eager=True,
         ) as runner:
+            if eager_min is not None:
+                runner.apply_model(_shard_small_eager_forwards)
             runner.apply_model(_observe_hc_layout)
             runs: list[TokensTextLogprobs] = []
             for step, count in enumerate((1, 2, 4, 1)):
@@ -536,10 +543,24 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
                 )
             layouts = runner.apply_model(_observed_hc_layout)
             assert len(layouts) == 4
+            eager_rows = eager_min or qwen4_model.HC_SP_EAGER_MIN_TOKENS
             for rows in layouts:
                 for tokens in (2, 4):
                     assert (tokens, tokens if tokens < replicated_below else 1) in rows
-                assert any(tokens > 4 for tokens, _ in rows)
+                # Every forward runs eagerly here: a prefill shards only from
+                # the eager row count.
+                sharded_prefill = []
+                for tokens, hidden in rows:
+                    if tokens <= 4:
+                        continue
+                    if min_tokens == 0 or tokens >= eager_rows:
+                        assert hidden < tokens, rows
+                        sharded_prefill.append(tokens)
+                    else:
+                        assert hidden == tokens, rows
+                assert bool(sharded_prefill) == (
+                    min_tokens == 0 or eager_min is not None
+                ), rows
             outputs.append(runs)
     for other in outputs[1:]:
         check_logprobs_close(
