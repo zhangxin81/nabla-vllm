@@ -125,6 +125,7 @@ def test_packed_block_size_holds_one_gdn_cycle_per_qsa_layer(tp_size: int) -> No
     block_size = packed_qsa_block_size(
         vllm_config, main_bytes, gdn_bytes, 8, gdn_state_bytes=gdn_bytes
     )
+    assert block_size is not None
     assert block_size % 8 == 0
     assert block_size % 4 == 0
     row = _row_bytes(block_size, 13, main_bytes, 128 * 2)
@@ -186,6 +187,7 @@ def test_packed_block_size_without_mtp_counts_only_target_qsa_layers() -> None:
         gdn_state_bytes=gdn_bytes,
     )
     # The draft's QSA layer widens the row, so fewer tokens are needed.
+    assert with_mtp is not None and without_mtp is not None
     assert without_mtp > with_mtp
 
 
