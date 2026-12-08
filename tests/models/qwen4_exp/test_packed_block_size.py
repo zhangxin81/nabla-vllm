@@ -86,6 +86,8 @@ def _make_vllm_config(
         model_config=SimpleNamespace(
             hf_text_config=text_cfg,
             dtype=torch.bfloat16,
+            use_mla=False,
+            architecture="Qwen4ExpForConditionalGeneration",
             get_head_size=lambda: text_cfg.head_dim,
             get_num_kv_heads=lambda _pc: local_kv_heads,
         ),
@@ -96,7 +98,12 @@ def _make_vllm_config(
             pipeline_parallel_size=1,
         ),
         speculative_config=(
-            SimpleNamespace(method="mtp", num_speculative_tokens=num_spec)
+            SimpleNamespace(
+                method="mtp",
+                num_speculative_tokens=num_spec,
+                draft_model_config=None,
+                draft_parallel_config=None,
+            )
             if num_spec
             else None
         ),
