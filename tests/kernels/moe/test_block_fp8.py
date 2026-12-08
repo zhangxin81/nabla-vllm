@@ -290,13 +290,25 @@ def test_unsorted_silu_block32_quant_preserves_all_bf16_gate_bits(use_ue8m0):
 @pytest.mark.parametrize("ep_size", [1, 4])
 @torch.inference_mode()
 def test_unsorted_silu_block32_quant_full_experts_match_unfused_with_ep(
-    rows, ep_size, use_ue8m0, monkeypatch, workspace_init, disable_deepgemm_ue8m0
+    rows, ep_size, use_ue8m0, monkeypatch, workspace_init
 ):
     """A no-op infinite clamp selects the unfused reference with identical routing."""
     from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
 
-    monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "1" if use_ue8m0 else "0")
-    is_deep_gemm_e8m0_used.cache_clear()
+    # Scope the override to this test. Setting it on the `monkeypatch` fixture
+    # while `disable_deepgemm_ue8m0` is active leaves VLLM_USE_DEEP_GEMM_E8M0=0
+    # behind for the rest of the session, which moves later [128, 128] cases
+    # onto the fused SiLU path.
+    with monkeypatch.context() as scoped:
+        scoped.setenv("VLLM_USE_DEEP_GEMM_E8M0", "1" if use_ue8m0 else "0")
+        is_deep_gemm_e8m0_used.cache_clear()
+        try:
+            _check_block32_quant_full_experts(rows, ep_size, monkeypatch)
+        finally:
+            is_deep_gemm_e8m0_used.cache_clear()
+
+
+def _check_block32_quant_full_experts(rows, ep_size, monkeypatch):
     torch.manual_seed(49)
     e, n, k, topk = 16, 640, 2560, 10
     a = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16) / 10
