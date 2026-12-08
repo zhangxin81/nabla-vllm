@@ -53,6 +53,15 @@ from vllm.utils.math_utils import round_up
 logger = init_logger(__name__)
 
 
+# Block-FP8 EP MoE shapes that run faster with Triton than with FI CUTLASS on
+# Hopper: (num_experts, intermediate_size_per_partition, hidden_dim,
+# experts_per_token). Qwen3.8-Flash-Next on H100 TP4+EP4: Triton is 6.5-14.5%
+# faster per forward step from 5 to 8192 tokens. FI CUTLASS quantizes the
+# top-k expanded activations (17.1 ms of a 199 ms step at 8192 tokens) and its
+# grouped GEMM is 1.7x slower than `fused_moe_kernel` at 5 tokens.
+_HOPPER_EP_TRITON_SHAPES = frozenset({(512, 640, 2560, 10)})
+
+
 class Fp8MoeBackend(Enum):
     # No kernel backend. Used for:
     # - out-of-tree platforms (OOT/TPU), where no backend is registered;
@@ -130,14 +139,24 @@ def _get_priority_backends(
     ):
         _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_TRTLLM)
 
-    # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP.
+    # On Hopper for Block Fp8, prefer Triton for TP and FI CUTLASS for EP,
+    # except for the shapes measured faster with Triton under EP as well.
     if (
         current_platform.is_cuda()
         and current_platform.is_device_capability(90)
         and activation_key == kFp8Dynamic128Sym
         and weight_key == kFp8Static128BlockSym
     ):
-        if moe_config.moe_parallel_config.ep_size > 1:
+        shape = (
+            moe_config.num_experts,
+            moe_config.intermediate_size_per_partition,
+            moe_config.hidden_dim,
+            moe_config.experts_per_token,
+        )
+        if (
+            moe_config.moe_parallel_config.ep_size > 1
+            and shape not in _HOPPER_EP_TRITON_SHAPES
+        ):
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.FLASHINFER_CUTLASS)
         else:
             _move_to_front(_AVAILABLE_BACKENDS, Fp8MoeBackend.TRITON)
