@@ -55,7 +55,7 @@ logger = init_logger(__name__)
 
 # Block-FP8 EP MoE shapes that run faster with Triton than with FI CUTLASS on
 # Hopper: (num_experts, intermediate_size_per_partition, hidden_dim,
-# experts_per_token). Qwen3.8-Flash-Next on H100 TP4+EP4: Triton is 6.5-14.5%
+# experts_per_token). Qwen3.8-Flash-Next on H100 TP4+EP4: Triton is 6.5-14.7%
 # faster per forward step from 5 to 8192 tokens. FI CUTLASS quantizes the
 # top-k expanded activations (17.1 ms of a 199 ms step at 8192 tokens) and its
 # grouped GEMM is 1.7x slower than `fused_moe_kernel` at 5 tokens.

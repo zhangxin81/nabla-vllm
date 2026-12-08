@@ -490,20 +490,32 @@ def test_fp8_aiter_env_selection(
 
 
 @pytest.mark.parametrize(
-    ("shape", "ep_size", "expected"),
+    ("shape", "tp_size", "ep_size", "expected"),
     [
-        pytest.param((512, 640, 2560, 10), 4, Fp8MoeBackend.TRITON, id="qwen4exp-ep"),
-        pytest.param((512, 640, 2560, 10), 1, Fp8MoeBackend.TRITON, id="qwen4exp-tp"),
+        pytest.param(
+            (512, 640, 2560, 10), 4, 4, Fp8MoeBackend.TRITON, id="qwen4exp-ep4"
+        ),
+        pytest.param(
+            (512, 640, 2560, 10), 4, 1, Fp8MoeBackend.TRITON, id="qwen4exp-tp4"
+        ),
+        pytest.param(
+            (512, 1280, 2560, 10),
+            2,
+            2,
+            Fp8MoeBackend.FLASHINFER_CUTLASS,
+            id="qwen4exp-ep2-unmeasured",
+        ),
         pytest.param(
             (256, 2048, 7168, 8),
             8,
+            8,
             Fp8MoeBackend.FLASHINFER_CUTLASS,
-            id="deepseek-ep",
+            id="deepseek-ep8",
         ),
     ],
 )
 def test_hopper_block_fp8_prefers_triton_for_measured_ep_shapes(
-    shape, ep_size, expected, monkeypatch
+    shape, tp_size, ep_size, expected, monkeypatch
 ):
     """On Hopper, block-FP8 MoE prefers FI CUTLASS under EP except for the
     shapes measured faster with Triton; TP keeps preferring Triton."""
@@ -518,10 +530,10 @@ def test_hopper_block_fp8_prefers_triton_for_measured_ep_shapes(
         num_experts=num_experts,
         experts_per_token=top_k,
         hidden_dim=hidden,
-        intermediate_size=intermediate * ep_size,
+        intermediate_size=intermediate * tp_size,
     )
     config.moe_parallel_config = FusedMoEParallelConfig(
-        tp_size=ep_size,
+        tp_size=tp_size,
         tp_rank=0,
         pcp_size=1,
         pcp_rank=0,
