@@ -1672,7 +1672,7 @@ def test_qsa_tile_union_per_row_call_matches_reference(num_requests: int) -> Non
         seq_lens=seq_lens,
         max_seq_len=max_seq_len,
     )
-    scratch = qsa_tile_union._SCRATCH[device.index]
+    scratch = _tile_union_scratch(device)
     torch.accelerator.synchronize()
     # The call took the per-row engine: at least half its tiles are wide.
     assert int(scratch.counter[0]) * 2 >= int(scratch.counter[1])
@@ -1686,6 +1686,14 @@ def test_qsa_tile_union_per_row_call_matches_reference(num_requests: int) -> Non
         head_dim**-0.5,
     ) * torch.sigmoid(output_gate)
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+def _tile_union_scratch(device: torch.device):
+    """The scratch entry `reserve_tile_union_scratch` files for this device."""
+    index = device.index
+    if index is None:
+        index = torch.accelerator.current_device_index()
+    return qsa_tile_union._SCRATCH[index]
 
 
 def _short_union_call(
@@ -1758,7 +1766,7 @@ def _short_union_call(
         seq_lens=seq_lens,
         max_seq_len=prefix,
     )
-    counter = qsa_tile_union._SCRATCH[device.index].counter
+    counter = _tile_union_scratch(device).counter
     torch.accelerator.synchronize()
     expected = _qsa_sparse_paged_attention_reference(
         q,
@@ -1910,7 +1918,7 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
     def fail_compile(**kwargs):
         pytest.fail(f"QSA compiled after warmup: {kwargs.get('fn')}")
 
-    scratch = qsa_tile_union._SCRATCH[device.index]
+    scratch = _tile_union_scratch(device)
     # (rows, disjoint): union calls with few tiles, with many tiles below the
     # side-stream row count and above it, then per-row calls at 4 splits and
     # at 1 split.
