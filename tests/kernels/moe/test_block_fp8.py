@@ -357,7 +357,7 @@ def test_unsorted_silu_block32_quant_full_experts_match_unfused_with_ep(
             )
             assert isinstance(result, torch.Tensor)
             results.append(result.clone())
-    assert (fused_calls > 0) == current_platform.is_device_capability(90)
+    assert (fused_calls > 0) == ("H100" in current_platform.get_device_name())
     assert torch.isfinite(results[0]).all()
     torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
 

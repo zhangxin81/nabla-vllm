@@ -224,7 +224,7 @@ def _silu_mul_quant_block32_launch(rows: int, h: int) -> tuple[int, int, int]:
     if rows * h <= 900_000:
         return 16, 1, 4
     if rows <= 51200:
-        block_g = 2 if groups >= 20 and rows * h > 6_000_000 else 1
+        block_g = 2 if groups % 2 == 0 and groups >= 20 and rows * h > 6_000_000 else 1
         return 16, block_g, 2
     return 8, groups, 2
 
@@ -315,7 +315,7 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             current_platform.is_cuda() and "H100" in current_platform.get_device_name()
         )
         self._h100_block32_activation = (
-            current_platform.is_cuda() and current_platform.is_device_capability(90)
+            current_platform.is_cuda() and "H100" in current_platform.get_device_name()
         )
         self.activation_key = activation_key
         super().__init__(moe_config, quant_config)
