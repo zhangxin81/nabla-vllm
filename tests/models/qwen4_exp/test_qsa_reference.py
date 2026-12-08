@@ -1316,8 +1316,7 @@ def test_qsa_block_expansion_correctness() -> None:
     assert actual[:, 11].tolist() == [6, 11]
 
 
-@pytest.fixture
-def tile_union_serves_small_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+def _serve_small_calls(patch: pytest.MonkeyPatch) -> None:
     """Serve every call the union engine's tests make, whatever its size.
 
     The row count, the head split and the union size a call needs to take the
@@ -1325,17 +1324,22 @@ def tile_union_serves_small_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     run it on small calls, on the 12-heads-per-KV-head split and with every
     union served.
     """
-    monkeypatch.setattr(
+    patch.setattr(
         qsa_tile_union,
         "MIN_ROWS",
         {torch.bfloat16: 0, torch.float8_e4m3fn: 0},
     )
-    monkeypatch.setattr(qsa_tile_union, "MAX_GROUP_SIZE", 12)
-    monkeypatch.setattr(
+    patch.setattr(qsa_tile_union, "MAX_GROUP_SIZE", 12)
+    patch.setattr(
         qsa_tile_union,
         "MAX_UNION_BLOCKS",
         {torch.bfloat16: 2**30, torch.float8_e4m3fn: 2**30},
     )
+
+
+@pytest.fixture
+def tile_union_serves_small_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve_small_calls(monkeypatch)
 
 
 @requires_qsa_kernels
@@ -1858,15 +1862,7 @@ def test_qsa_tile_union_matches_reference_for_non_positive_k_scale(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
-@requires_qsa_kernels
-@pytest.mark.usefixtures("tile_union_serves_small_calls")
-@create_new_process_for_each_test("spawn")
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(90),
-    reason="the tile-union prefill runs on sm_90",
-)
-def test_qsa_tile_union_warmup_covers_every_call() -> None:
-    """Union calls of both launch shapes and per-row calls compile nothing."""
+def _check_tile_union_warmup_covers_every_call() -> None:
     from vllm.triton_utils import triton
 
     torch.manual_seed(5)
@@ -2001,6 +1997,21 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
 
 
 @requires_qsa_kernels
+@create_new_process_for_each_test("spawn")
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+def test_qsa_tile_union_warmup_covers_every_call() -> None:
+    """Union calls of both launch shapes and per-row calls compile nothing."""
+    # The spawned process does not run the fixture, and these calls are
+    # smaller than the production row gate.
+    with pytest.MonkeyPatch.context() as patch:
+        _serve_small_calls(patch)
+        _check_tile_union_warmup_covers_every_call()
+
+
+@requires_qsa_kernels
 @pytest.mark.usefixtures("tile_union_serves_small_calls")
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(90),
@@ -2022,10 +2033,14 @@ def test_qsa_tile_union_falls_back_per_tile(
     """
     torch.manual_seed(23)
     device = torch.device("cuda")
+    # The expansion appends the tokens of each row's open group (the causal
+    # tail), and the positions of eight consecutive rows span two groups.
+    open_groups = 2
+    limit = 624 + open_groups
     monkeypatch.setattr(
         qsa_tile_union,
         "MAX_UNION_BLOCKS",
-        {torch.bfloat16: 624, torch.float8_e4m3fn: 624},
+        {torch.bfloat16: limit, torch.float8_e4m3fn: limit},
     )
     head_dim, page_size = 256, 784
     block_topk = 512
@@ -2100,8 +2115,8 @@ def test_qsa_tile_union_falls_back_per_tile(
     assert scratch.row_mode[:served_rows].eq(1).all()
     assert scratch.row_mode[served_rows:num_rows].eq(0).all()
     unions = scratch.ucnt[:tiles]
-    assert unions[: lead_rows // 8].eq(512).all()
-    assert int(unions[lead_rows // 8]) == 624
+    assert unions[: lead_rows // 8].eq(512 + open_groups).all()
+    assert int(unions[lead_rows // 8]) == limit
     assert (unions[lead_rows // 8 + 1 :] > qsa_tile_union.WIDE_BLOCKS).all()
     expected = _qsa_sparse_paged_attention_reference(
         q,
