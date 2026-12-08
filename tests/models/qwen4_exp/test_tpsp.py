@@ -500,12 +500,12 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    # (threshold, or None for the default; forwards below it stay replicated;
-    # the eager row count, or None for the default)
-    for min_tokens, replicated_below, eager_min in (
-        (4, 4, 16),
-        (0, 0, None),
-        (None, qwen4_model.HC_SP_MIN_TOKENS, None),
+    # (threshold, or None for the default; the eager row count, or None for
+    # the default)
+    for min_tokens, eager_min in (
+        (4, 16),
+        (0, None),
+        (None, None),
     ):
         with vllm_runner(
             model,
@@ -546,7 +546,9 @@ def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
             eager_rows = eager_min or qwen4_model.HC_SP_EAGER_MIN_TOKENS
             for rows in layouts:
                 for tokens in (2, 4):
-                    assert (tokens, tokens if tokens < replicated_below else 1) in rows
+                    # A decode step of this test is eager and below the eager
+                    # row count: it shards only when every forward does.
+                    assert (tokens, 1 if min_tokens == 0 else tokens) in rows
                 # Every forward runs eagerly here: a prefill shards only from
                 # the eager row count.
                 sharded_prefill = []
