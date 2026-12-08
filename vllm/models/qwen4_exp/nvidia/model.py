@@ -11,7 +11,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode, CompilationMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -508,9 +508,7 @@ def get_hc_sp_graph_tokens(vllm_config: VllmConfig) -> int:
     return compilation.max_prefill_cudagraph_capture_tokens or 0
 
 
-def hc_sp_shards_rows(
-    num_tokens: int, min_tokens: int, graph_tokens: int
-) -> bool:
+def hc_sp_shards_rows(num_tokens: int, min_tokens: int, graph_tokens: int) -> bool:
     """Whether a forward with `num_tokens` padded rows shards the HC rows.
 
     `min_tokens` is `get_hc_sp_min_tokens`; `0` shards every forward.

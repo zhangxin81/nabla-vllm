@@ -477,7 +477,7 @@ def _observed_hc_layout(model) -> list[tuple[int, int]]:
     return _hc_layout_rows
 
 
-def _shard_small_eager_forwards() -> None:
+def _shard_small_eager_forwards(model) -> None:
     """Let the eager prefill of the test reach the eager row count."""
     qwen4_model.HC_SP_EAGER_MIN_TOKENS = 16
 
