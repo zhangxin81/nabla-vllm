@@ -1706,8 +1706,10 @@ def _short_union_call(
     520 rows of one request extend a 1024-token prefix. Row j selects blocks
     0..j % 3 plus the open group's tail, so every tile's union is 16 or 20
     tokens and ends with padding entries. Physical block 0 is outside the
-    request's table, as the engine's null block is. Returns the output, the
-    gated reference, the wide-tile count and the tile count.
+    request's table, as the engine's null block is. `k_scale` and a V scale of
+    2.0 dequant an fp8 cache; a bf16 cache keeps unit scales, as in the engine.
+    Returns the output, the gated reference, the wide-tile count and the tile
+    count.
     """
     device = torch.device("cuda")
     torch.manual_seed(5)
@@ -1742,6 +1744,9 @@ def _short_union_call(
         block_topk * 4,
         logical_indices,
     )
+    v_scale = 1.0 if cache_dtype == torch.bfloat16 else 2.0
+    if cache_dtype == torch.bfloat16:
+        k_scale = 1.0
     qsa_tile_union.reserve_tile_union_scratch(
         device,
         max_tokens=num_rows,
@@ -1760,7 +1765,7 @@ def _short_union_call(
         use_prefill_config=True,
         out=actual,
         k_scale=k_scale,
-        v_scale=2.0,
+        v_scale=v_scale,
         output_gate=output_gate,
         query_start_loc=query_start_loc,
         seq_lens=seq_lens,
@@ -1777,7 +1782,7 @@ def _short_union_call(
         token_to_req,
         head_dim**-0.5,
         k_scale=k_scale,
-        v_scale=2.0,
+        v_scale=v_scale,
     ) * torch.sigmoid(output_gate)
     return actual, expected, int(counter[0]), int(counter[1])
 
@@ -1950,8 +1955,12 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
                 max_seq_len=context,
             )
             torch.accelerator.synchronize()
-            wide = int(scratch.counter[0]) * 2 >= int(scratch.counter[1])
-            assert wide != disjoint, (rows, disjoint, wide)
+            # The gate ran on every tile of the call; a counter left at zero
+            # would otherwise read as "wide".
+            tiles = int(scratch.counter[1])
+            assert tiles == rows // 8, (rows, disjoint, tiles)
+            wide = int(scratch.counter[0]) * 2 >= tiles
+            assert wide == disjoint, (rows, disjoint, wide)
             expected = _qsa_sparse_paged_attention_reference(
                 q[:rows],
                 k_cache,
