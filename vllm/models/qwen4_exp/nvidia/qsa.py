@@ -77,6 +77,7 @@ from .ops.qsa_prefill_deepgemm import (
     deepgemm_prefill_supported,
     reserve_deepgemm_prefill,
 )
+from .ops.qsa_tile_union import tile_union_supported
 from .qsa_indexer import QSAIndexer
 
 
@@ -687,7 +688,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # MTP skip_topk steps reuse rows frozen from step 0; the valid count
         # is a row column, so compaction/reuse keep it paired with the content.
         self.topk_indices_buffer = topk_indices_buffer
-        if index_group is None and _is_sm90():
+        if (
+            index_group is None
+            and _is_sm90()
+            and tile_union_supported(self.num_heads, self.num_kv_heads)
+        ):
             from .ops.qsa_tile_union import reserve_tile_union_scratch
 
             # Reserved before the memory profile, so the KV cache sizing

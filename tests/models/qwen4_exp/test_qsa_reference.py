@@ -1316,7 +1316,30 @@ def test_qsa_block_expansion_correctness() -> None:
     assert actual[:, 11].tolist() == [6, 11]
 
 
+@pytest.fixture
+def tile_union_serves_small_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Serve every call the union engine's tests make, whatever its size.
+
+    The row count, the head split and the union size a call needs to take the
+    union engine are H100 performance policy. The engine's correctness tests
+    run it on small calls, on the 12-heads-per-KV-head split and with every
+    union served.
+    """
+    monkeypatch.setattr(
+        qsa_tile_union,
+        "MIN_ROWS",
+        {torch.bfloat16: 0, torch.float8_e4m3fn: 0},
+    )
+    monkeypatch.setattr(qsa_tile_union, "MAX_GROUP_SIZE", 12)
+    monkeypatch.setattr(
+        qsa_tile_union,
+        "MAX_UNION_BLOCKS",
+        {torch.bfloat16: 2**30, torch.float8_e4m3fn: 2**30},
+    )
+
+
 @requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
 @pytest.mark.parametrize(
     (
         "num_rows",
@@ -1561,6 +1584,7 @@ def test_qsa_sparse_paged_attention_correctness(
 
 
 @requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(90),
     reason="the tile-union prefill runs on sm_90",
@@ -1788,6 +1812,7 @@ def _short_union_call(
 
 
 @requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(90),
     reason="the tile-union prefill runs on sm_90",
@@ -1811,6 +1836,7 @@ def test_qsa_tile_union_padding_entries_do_not_read_the_null_block(
 
 
 @requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(90),
     reason="the tile-union prefill runs on sm_90",
@@ -1833,6 +1859,7 @@ def test_qsa_tile_union_matches_reference_for_non_positive_k_scale(
 
 
 @requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(90),
@@ -1911,7 +1938,7 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
         block_table,
         num_query_heads=6,
         selection_width=selection_width,
-        union_gate=True,
+        union_row_mode=True,
     )
     qsa_tile_union.warmup_qsa_tile_union(
         kv_cache.transpose(1, 2),
@@ -1971,6 +1998,178 @@ def test_qsa_tile_union_warmup_covers_every_call() -> None:
                 head_dim**-0.5,
             ) * torch.sigmoid(output_gate[:rows])
             torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.usefixtures("tile_union_serves_small_calls")
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("lead_rows", [512, 2048], ids=["inline", "side_stream"])
+def test_qsa_tile_union_falls_back_per_tile(
+    cache_dtype: torch.dtype, lead_rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tiles over the union limit take the per-row kernel; the rest the union.
+
+    The first `lead_rows` rows of one request select the same 512 blocks. The
+    next eight shift 16 blocks per row (a union of 624, the limit) and the
+    last sixteen 32 blocks per row (a union of 736). Neighbours share at least
+    15/16 of their blocks, so no tile is wide and the call is not a per-row
+    one: both engines write the output, also with the per-row kernel on the
+    side stream.
+    """
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    monkeypatch.setattr(
+        qsa_tile_union,
+        "MAX_UNION_BLOCKS",
+        {torch.bfloat16: 624, torch.float8_e4m3fn: 624},
+    )
+    head_dim, page_size = 256, 784
+    block_topk = 512
+    selection_width = block_topk * 4 + 3
+    shifts = torch.cat(
+        [torch.zeros(lead_rows), 16 * torch.arange(8), 32 * torch.arange(16)]
+    )
+    num_rows = shifts.numel()
+    served_rows = lead_rows + 8
+    context = 6144
+    pages = context // page_size + 1
+    q = torch.randn(num_rows, 6, head_dim, device=device, dtype=torch.bfloat16)
+    output_gate = torch.randn_like(q)
+    kv_cache = torch.randn(pages + 1, page_size, 1, 2 * head_dim, device=device)
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    if cache_dtype == torch.float8_e4m3fn:
+        k_scale, v_scale = 0.5, 2.0
+        k_cache = (k_cache / k_scale).to(cache_dtype)
+        v_cache = (v_cache / v_scale).to(cache_dtype)
+    else:
+        k_scale = v_scale = 1.0
+    block_table = torch.arange(1, pages + 1, device=device, dtype=torch.int32)[None]
+    token_to_req = torch.zeros(num_rows, device=device, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_rows], device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([context], device=device, dtype=torch.int32)
+    rows = torch.arange(num_rows, device=device)
+    blocks = shifts.to(device)[:, None] + torch.arange(block_topk, device=device)[None]
+    query_positions = context - num_rows + rows
+    visible_blocks = torch.minimum(
+        (query_positions + 1) // 4, torch.full_like(query_positions, context) // 4
+    ).to(torch.int32)
+    logical_indices = torch.empty(
+        (num_rows, selection_width + 1), device=device, dtype=torch.int32
+    )
+    qsa_indexer_ops.expand_qsa_block_indices(
+        blocks.to(torch.int32),
+        query_positions,
+        visible_blocks,
+        4,
+        block_topk * 4,
+        logical_indices,
+    )
+    qsa_tile_union.reserve_tile_union_scratch(
+        device,
+        max_tokens=num_rows,
+        max_requests=1,
+        max_context_tokens=context,
+        selection_width=selection_width,
+    )
+    actual = torch.full_like(q, torch.nan)
+    qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config=True,
+        out=actual,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        output_gate=output_gate,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        max_seq_len=context,
+    )
+    scratch = _tile_union_scratch(device)
+    torch.accelerator.synchronize()
+    tiles = num_rows // 8
+    assert int(scratch.counter[0]) == 0  # no wide tile: not a per-row call
+    assert int(scratch.counter[1]) == tiles
+    assert scratch.row_mode[:served_rows].eq(1).all()
+    assert scratch.row_mode[served_rows:num_rows].eq(0).all()
+    unions = scratch.ucnt[:tiles]
+    assert unions[: lead_rows // 8].eq(512).all()
+    assert int(unions[lead_rows // 8]) == 624
+    assert (unions[lead_rows // 8 + 1 :] > qsa_tile_union.WIDE_BLOCKS).all()
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices[:, :selection_width],
+        block_table,
+        token_to_req,
+        head_dim**-0.5,
+        k_scale=k_scale,
+        v_scale=v_scale,
+    ) * torch.sigmoid(output_gate)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+@pytest.mark.parametrize(
+    ("num_rows", "max_seq_len", "cache_dtype", "num_query_heads", "expected"),
+    [
+        pytest.param(4095, 8192, torch.float8_e4m3fn, 6, False, id="fp8_below_rows"),
+        pytest.param(4096, 8192, torch.float8_e4m3fn, 6, True, id="fp8_at_rows"),
+        pytest.param(3071, 8192, torch.bfloat16, 6, False, id="bf16_below_rows"),
+        pytest.param(3072, 8192, torch.bfloat16, 6, True, id="bf16_at_rows"),
+        pytest.param(8192, 16384, torch.float8_e4m3fn, 6, True, id="long_context"),
+        pytest.param(8192, 8192, torch.float8_e4m3fn, 12, False, id="heads_12"),
+        pytest.param(8192, 8192, torch.float8_e4m3fn, 8, True, id="heads_8"),
+    ],
+)
+def test_qsa_tile_union_eligible(
+    num_rows: int,
+    max_seq_len: int,
+    cache_dtype: torch.dtype,
+    num_query_heads: int,
+    expected: bool,
+) -> None:
+    """The dispatch reads the row count per cache dtype and the head split.
+
+    A long context alone keeps a call on the union engine: its tiles over the
+    union limit fall back one by one.
+    """
+    device = torch.device("cuda")
+    qsa_tile_union.reserve_tile_union_scratch(
+        device,
+        max_tokens=8192,
+        max_requests=1,
+        max_context_tokens=16384,
+        selection_width=2051,
+    )
+    q = torch.empty(num_rows, num_query_heads, 256, device=device)
+    k_cache = torch.empty(1, 784, 1, 256, device=device, dtype=cache_dtype)
+    indices = torch.zeros(num_rows, 2052, device=device, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_rows], device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([max_seq_len], device=device, dtype=torch.int32)
+    eligible = qsa_tile_union.tile_union_eligible(
+        q,
+        k_cache,
+        indices,
+        use_prefill_config=True,
+        valid_counts=None,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        max_seq_len=max_seq_len,
+    )
+    assert eligible is expected
 
 
 @requires_qsa_kernels

@@ -106,7 +106,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     stride_output_head,
     stride_output_gate_row,
     stride_output_gate_head,
-    union_gate_ptr,
+    union_row_mode_ptr,
     num_rows,
     num_cache_blocks,
     num_requests,
@@ -123,10 +123,10 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
     UNION_GATED: tl.constexpr,
 ) -> None:
-    # A tile-union call writes the rows of its non-wide tiles itself.
-    if UNION_GATED and tl.load(union_gate_ptr) * 2 < tl.load(union_gate_ptr + 1):
-        return
+    # A tile-union call writes the rows of its union-served tiles itself.
     row = tl.program_id(0)
+    if UNION_GATED and tl.load(union_row_mode_ptr + row) != 0:
+        return
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
@@ -294,7 +294,7 @@ def _qsa_merge_splitk_kernel(
     stride_output_head,
     stride_output_gate_row,
     stride_output_gate_head,
-    union_gate_ptr,
+    union_row_mode_ptr,
     num_rows,
     HEAD_DIM: tl.constexpr,
     NUM_QUERY_HEADS: tl.constexpr,
@@ -302,9 +302,9 @@ def _qsa_merge_splitk_kernel(
     BLOCK_SPLITS: tl.constexpr,
     UNION_GATED: tl.constexpr,
 ) -> None:
-    if UNION_GATED and tl.load(union_gate_ptr) * 2 < tl.load(union_gate_ptr + 1):
-        return
     row = tl.program_id(0)
+    if UNION_GATED and tl.load(union_row_mode_ptr + row) != 0:
+        return
     head = tl.program_id(1)
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -852,12 +852,12 @@ def _qsa_sparse_paged_splitk(
     output_scale: float,
     *,
     valid_counts: torch.Tensor | None,
-    union_gate: torch.Tensor | None = None,
+    union_row_mode: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config.
 
-    `union_gate` is a tile-union call's `[wide tiles, tiles]` counter: the
-    programs return at once unless the call is per-row.
+    `union_row_mode` is a tile-union call's per-row modes: the programs of a
+    row the union engine writes return at once.
     """
     is_fp8 = k_cache.dtype != torch.bfloat16
     group_size = q.shape[1] // k_cache.shape[2]
@@ -918,7 +918,7 @@ def _qsa_sparse_paged_splitk(
         out.stride(1),
         output_gate_view.stride(0),
         output_gate_view.stride(1),
-        union_gate if union_gate is not None else token_to_req,
+        union_row_mode if union_row_mode is not None else token_to_req,
         q.shape[0],
         k_cache.shape[0],
         block_table.shape[0],
@@ -935,7 +935,7 @@ def _qsa_sparse_paged_splitk(
         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
         if physical_indices
         else 0,
-        UNION_GATED=union_gate is not None,
+        UNION_GATED=union_row_mode is not None,
         num_warps=partial_warps,
         num_stages=2,
     )
@@ -951,13 +951,13 @@ def _qsa_sparse_paged_splitk(
         out.stride(1),
         output_gate_view.stride(0),
         output_gate_view.stride(1),
-        union_gate if union_gate is not None else token_to_req,
+        union_row_mode if union_row_mode is not None else token_to_req,
         q.shape[0],
         HEAD_DIM=q.shape[2],
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
-        UNION_GATED=union_gate is not None,
+        UNION_GATED=union_row_mode is not None,
         num_warps=2,
         num_stages=1,
     )
@@ -971,11 +971,11 @@ def warmup_qsa_sparse_paged_attention(
     num_query_heads: int,
     selection_width: int,
     physical_indices: bool = False,
-    union_gate: bool = False,
+    union_row_mode: bool = False,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge and, for logical indices, the Blackwell FP8 kernel.
 
-    `union_gate` also warms the gated variants a tile-union call launches.
+    `union_row_mode` also warms the gated variants a tile-union call launches.
     """
     head_dim = kv_cache.shape[-1] // 2
     key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
@@ -1047,8 +1047,8 @@ def warmup_qsa_sparse_paged_attention(
     num_cache_blocks = kv_cache.shape[0]
 
     warmed: list[tuple[int | str, ...]] = []
-    gate_ptr = TritonWarmupTensor(torch.int32)
-    for gated in (False, True) if union_gate else (False,):
+    row_mode_ptr = TritonWarmupTensor(torch.int32)
+    for gated in (False, True) if union_row_mode else (False,):
         for block_n, warps, num_tiles, num_splits in sorted(profiles):
             if num_splits == 1:
                 partial_output_ptr = output_ptr
@@ -1090,7 +1090,7 @@ def warmup_qsa_sparse_paged_attention(
                 head_stride,
                 row_stride,
                 head_stride,
-                gate_ptr,
+                row_mode_ptr,
                 num_rows,
                 num_cache_blocks,
                 num_requests,
@@ -1122,7 +1122,7 @@ def warmup_qsa_sparse_paged_attention(
                     head_stride,
                     row_stride,
                     head_stride,
-                    gate_ptr,
+                    row_mode_ptr,
                     num_rows,
                     HEAD_DIM=head_dim,
                     NUM_QUERY_HEADS=num_query_heads,

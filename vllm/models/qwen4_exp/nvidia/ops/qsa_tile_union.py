@@ -13,13 +13,15 @@ its unions from the packed selection buffer without a host sync:
 1. `_scatter_kernel` ORs every entry into its tile's row of a persistent
    all-zero bitmap (bit `row_in_tile * 4 + pos % 4` of word `pos // 4`).
 2. `_compact_kernel` turns the bitmap row into the ascending union of blocks
-   plus 32-bit (row, token) membership words, and re-zeroes the row.
+   plus 32-bit (row, token) membership words, and re-zeroes the row. A union
+   over more blocks than `MAX_UNION_BLOCKS` marks its tile per-row.
 3. `_attn_kernel` streams the union of one (tile, KV head) with a
    membership-masked online softmax, reading the paged K/V cache in place.
 
-The split-K kernel (and its merge) carry a gate on the same counter, so exactly
-one engine writes each output row. The scratch is reserved once per device
-from the scheduler bounds.
+The split-K kernel (and its merge) carry a gate on a mode per row that
+`_compact_kernel` sets for the rows of union-served tiles, so exactly one
+engine writes each output row. The scratch is reserved once per device from
+the scheduler bounds.
 """
 
 from __future__ import annotations
@@ -45,10 +47,21 @@ COMPACT_FEW = (4096, 8)  # fewer tiles: a shorter serial scan per tile
 # their blocks is wide; real prefill indices leave fewer than 3% of the tiles
 # wide, independent random selections most of them.
 WIDE_OVERLAP_INV = 7
-MIN_ROWS = 512  # smaller calls keep the per-row kernel
+# H100 A/B against the per-row split-K kernel on the TP4 split (6 query heads
+# per KV head), timed eagerly: below these row counts the union engine's few
+# tiles leave SMs idle, and its launch overhead outweighs the gain.
+MIN_ROWS = {torch.bfloat16: 3072, torch.float8_e4m3fn: 4096}
+# A tile's union grows with the positions of its rows (about 2.5x a row's
+# blocks at 16k tokens). Past these block counts the per-row kernel, which
+# reads each row's blocks once, is the faster one; its crossover is lower on
+# an fp8 cache, where it reads half the bytes.
+MAX_UNION_BLOCKS = {torch.bfloat16: 1400, torch.float8_e4m3fn: 1200}
+# Query heads per KV head: a tile's accumulator has 8 * heads rows, and 12
+# heads spill it (2.5x slower than the per-row kernel on H100).
+MAX_GROUP_SIZE = 8
 SIDE_STREAM_MIN_ROWS = 2048  # below this the per-row gate runs inline
 MAX_CONTEXT_TOKENS = 262144
-WIDE_BLOCKS = 2**30  # union size recorded for a tile of a per-row call
+WIDE_BLOCKS = 2**30  # union size recorded for a tile the per-row kernel writes
 LOG2E = 1.4426950408889634
 
 
@@ -61,8 +74,9 @@ class TileUnionScratch:
     umask: torch.Tensor  # int32 [max_tiles * ucap]: (row, token) membership
     ucnt: torch.Tensor  # int32 [max_tiles]
     tinfo: torch.Tensor  # int32 [2 * max_tiles]: (request, first row) per tile
-    counter: torch.Tensor  # int32 [2]: wide tiles, tiles in the call
+    counter: torch.Tensor  # int32 [2 + max_tokens]: wide tiles, tiles, a mode per row
     side_stream: torch.cuda.Stream
+    row_mode: torch.Tensor  # int32 [max_tokens]: 1 where the union engine writes
     max_tokens: int
     max_requests: int
     max_context_tokens: int
@@ -106,14 +120,16 @@ def reserve_tile_union_scratch(
     nb = cdiv(max_context_tokens, BLK)
     ucap = min(nb, G * selection_width)
     i32 = dict(dtype=torch.int32, device=device)
+    counter = torch.zeros(2 + max_tokens, **i32)
     scratch = TileUnionScratch(
         bitmap=torch.zeros(max_tiles * nb, **i32),
         uid=torch.empty(max_tiles * ucap, **i32),
         umask=torch.empty(max_tiles * ucap, **i32),
         ucnt=torch.empty(max_tiles, **i32),
         tinfo=torch.empty(2 * max_tiles, **i32),
-        counter=torch.zeros(2, **i32),
+        counter=counter,
         side_stream=torch.cuda.Stream(device),
+        row_mode=counter[2:],
         max_tokens=max_tokens,
         max_requests=max_requests,
         max_context_tokens=max_context_tokens,
@@ -123,6 +139,11 @@ def reserve_tile_union_scratch(
     )
     _SCRATCH[device.index] = scratch
     return scratch
+
+
+def tile_union_supported(num_query_heads: int, num_kv_heads: int) -> bool:
+    """Whether the union engine serves any call of this query/KV head split."""
+    return num_query_heads <= MAX_GROUP_SIZE * num_kv_heads
 
 
 def tile_union_eligible(
@@ -141,9 +162,11 @@ def tile_union_eligible(
         return False
     if not _is_sm90() or not use_prefill_config or valid_counts is not None:
         return False
-    if q.shape[0] <= MIN_ROWS or max_seq_len <= BLK * 64:
-        return False
     if k_cache.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+        return False
+    if not tile_union_supported(q.shape[1], k_cache.shape[2]):
+        return False
+    if q.shape[0] < MIN_ROWS[k_cache.dtype]:
         return False
     if indices.shape[1] - 1 < 16:
         return False
@@ -299,13 +322,14 @@ def _scatter_kernel(
         tl.atomic_or(bm_row + (e >> 2), bits, mask=rest, sem="relaxed")
 
 
-@triton.jit(do_not_specialize=["n_req", "nb", "ucap"])
+@triton.jit(do_not_specialize=["n_req", "nb", "ucap", "u_max"])
 def _compact_kernel(
     bm_ptr,
     uid_ptr,
     umask_ptr,
     ucnt_ptr,
     tinfo_ptr,
+    mode_ptr,
     cnt_ptr,
     o_ptr,
     cu_q_ptr,
@@ -316,6 +340,7 @@ def _compact_kernel(
     stride_o_head,
     nb,
     ucap,
+    u_max,
     G: tl.constexpr,
     HQ: tl.constexpr,
     HD: tl.constexpr,
@@ -324,7 +349,8 @@ def _compact_kernel(
 ):
     # Per tile: the ascending union of blocks (first token) plus 32-bit (row,
     # token) membership words; re-zeroes the bitmap row and records the tile's
-    # (request, first row).
+    # (request, first row). A union over more than `u_max` blocks marks the
+    # tile per-row, as a per-row call does: its rows' modes stay 0.
     tile = tl.program_id(0)
     b, toff = _locate(cu_q_ptr, n_req, tile, G, True)
     if b >= n_req:
@@ -359,12 +385,19 @@ def _compact_kernel(
         tl.store(uid_ptr + ub + pos, base - d, mask=nz)
         tl.store(umask_ptr + ub + pos, w << d, mask=nz)
         cnt += tl.sum(nz.to(tl.int32), axis=0)
-    tl.store(ucnt_ptr + tile, cnt)
+    served = cnt <= u_max
+    tl.store(ucnt_ptr + tile, tl.where(served, cnt, WIDE))
+    rows = tl.minimum(q_len - j0, G)
+    offs_r = tl.arange(0, G)
+    tl.store(
+        mode_ptr + q0 + j0 + offs_r,
+        tl.full([G], 1, tl.int32),
+        mask=(offs_r < rows) & served,
+    )
     if cnt == 0:
         # No row of the tile has a key: the attention skips it and its rows
         # are 0.
         offs_e = tl.arange(0, CH)
-        rows = tl.minimum(q_len - j0, G)
         elems = rows * HQ * HD
         o_tile = o_ptr + (q0 + j0).to(tl.int64) * stride_o_row
         for e0 in range(0, elems, CH):
@@ -600,8 +633,6 @@ def qsa_tile_union_attention(
         MIN_OVERLAP_INV=WIDE_OVERLAP_INV,
         num_warps=4,
     )
-    if use_side:
-        scratch.side_stream.wait_stream(main)
     chunks = cdiv(selection_width, SCAT_CH)
     per_program = chunks if use_side else 1
     _scatter_kernel[(num_rows, cdiv(chunks, per_program))](
@@ -635,13 +666,9 @@ def qsa_tile_union_attention(
             softmax_scale,
             output_scale,
             valid_counts=None,
-            union_gate=scratch.counter,
+            union_row_mode=scratch.row_mode,
         )
 
-    if use_side:
-        # The per-row engine's gated programs overlap the union build.
-        with torch.cuda.stream(scratch.side_stream):
-            per_row()
     compact_ch, compact_warps = (
         COMPACT_MANY if tiles_ub >= _num_sms(q.device.index) else COMPACT_FEW
     )
@@ -651,6 +678,7 @@ def qsa_tile_union_attention(
         scratch.umask,
         scratch.ucnt,
         scratch.tinfo,
+        scratch.row_mode,
         scratch.counter,
         out,
         query_start_loc,
@@ -661,6 +689,7 @@ def qsa_tile_union_attention(
         out.stride(1),
         scratch.nb,
         scratch.ucap,
+        MAX_UNION_BLOCKS[k_cache.dtype],
         G=G,
         HQ=num_query_heads,
         HD=head_dim,
@@ -668,6 +697,12 @@ def qsa_tile_union_attention(
         WIDE=WIDE_BLOCKS + 1,
         num_warps=compact_warps,
     )
+    if use_side:
+        # The per-row engine's programs return at once for the rows the union
+        # attention writes, so the two overlap.
+        scratch.side_stream.wait_stream(main)
+        with torch.cuda.stream(scratch.side_stream):
+            per_row()
     _attn_kernel[(tiles_ub, num_kv_heads)](
         q,
         k_cache,
@@ -792,6 +827,7 @@ def warmup_qsa_tile_union(
             i32(),
             i32(),
             i32(),
+            i32(),
             bf16(),
             i32(),
             i32(),
@@ -801,6 +837,7 @@ def warmup_qsa_tile_union(
             head_dim,
             nb,
             ucap,
+            MAX_UNION_BLOCKS[cache_dtype],
             G=G,
             HQ=num_query_heads,
             HD=head_dim,
