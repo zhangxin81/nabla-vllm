@@ -1688,6 +1688,137 @@ def test_qsa_tile_union_per_row_call_matches_reference(num_requests: int) -> Non
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+def _short_union_call(
+    cache_dtype: torch.dtype,
+    k_scale: float,
+    null_block_nan: bool,
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    """One union-served call and its dense reference.
+
+    520 rows of one request extend a 1024-token prefix. Row j selects blocks
+    0..j % 3 plus the open group's tail, so every tile's union is 16 or 20
+    tokens and ends with padding entries. Physical block 0 is outside the
+    request's table, as the engine's null block is. Returns the output, the
+    gated reference, the wide-tile count and the tile count.
+    """
+    device = torch.device("cuda")
+    torch.manual_seed(5)
+    head_dim, page_size, prefix, num_rows = 256, 64, 1024, 520
+    block_topk = 512
+    selection_width = block_topk * 4 + 3
+    pages = prefix // page_size + 1
+    q = torch.randn(num_rows, 6, head_dim, device=device, dtype=torch.bfloat16)
+    output_gate = torch.randn_like(q)
+    kv_cache = torch.randn(pages + 1, page_size, 1, 2 * head_dim, device=device)
+    if null_block_nan:
+        kv_cache[0] = float("nan")
+    kv_cache = kv_cache.to(cache_dtype)
+    k_cache, v_cache = kv_cache.split(head_dim, dim=-1)
+    block_table = torch.arange(1, pages + 1, device=device, dtype=torch.int32)[None]
+    token_to_req = torch.zeros(num_rows, device=device, dtype=torch.int32)
+    query_start_loc = torch.tensor([0, num_rows], device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([prefix], device=device, dtype=torch.int32)
+    rows = torch.arange(num_rows, device=device)
+    columns = torch.arange(block_topk, device=device)
+    blocks = torch.minimum(columns[None], (rows % 3)[:, None])
+    query_positions = prefix - num_rows + rows
+    visible_blocks = (rows % 3 + 1).to(torch.int32)
+    logical_indices = torch.empty(
+        (num_rows, selection_width + 1), device=device, dtype=torch.int32
+    )
+    qsa_indexer_ops.expand_qsa_block_indices(
+        blocks.to(torch.int32),
+        query_positions,
+        visible_blocks,
+        4,
+        block_topk * 4,
+        logical_indices,
+    )
+    qsa_tile_union.reserve_tile_union_scratch(
+        device,
+        max_tokens=num_rows,
+        max_requests=1,
+        max_context_tokens=prefix,
+        selection_width=selection_width,
+    )
+    actual = torch.full_like(q, torch.nan)
+    qsa_ops.qsa_sparse_paged_attention(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        use_prefill_config=True,
+        out=actual,
+        k_scale=k_scale,
+        v_scale=2.0,
+        output_gate=output_gate,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        max_seq_len=prefix,
+    )
+    counter = qsa_tile_union._SCRATCH[device.index].counter
+    torch.accelerator.synchronize()
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_cache,
+        v_cache,
+        logical_indices[:, :selection_width],
+        block_table,
+        token_to_req,
+        head_dim**-0.5,
+        k_scale=k_scale,
+        v_scale=2.0,
+    ) * torch.sigmoid(output_gate)
+    return actual, expected, int(counter[0]), int(counter[1])
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qsa_tile_union_padding_entries_do_not_read_the_null_block(
+    cache_dtype: torch.dtype,
+) -> None:
+    """A NaN null block stays out of the output when a tile has padding entries.
+
+    Padding entries have no member, but their values enter the V dot product as
+    `0 * value`, which is NaN for a NaN value. They must read a block of the
+    request, not physical block 0.
+    """
+    actual, expected, wide, tiles = _short_union_call(
+        cache_dtype, k_scale=0.5, null_block_nan=True
+    )
+    assert wide * 2 < tiles  # the union kernel wrote every row
+    assert torch.isfinite(actual.float()).all()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@requires_qsa_kernels
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(90),
+    reason="the tile-union prefill runs on sm_90",
+)
+@pytest.mark.parametrize("k_scale", [-0.5, 0.0], ids=["negative", "zero"])
+def test_qsa_tile_union_matches_reference_for_non_positive_k_scale(
+    k_scale: float,
+) -> None:
+    """The folded K scale may be zero or negative; masked logits stay masked.
+
+    The K scale multiplies the softmax scale. Scaling after the mask turns
+    `-inf` into `+inf` or NaN for a non-positive scale.
+    """
+    actual, expected, wide, tiles = _short_union_call(
+        torch.float8_e4m3fn, k_scale=k_scale, null_block_nan=False
+    )
+    assert wide * 2 < tiles
+    assert torch.isfinite(actual.float()).all()
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
 @requires_qsa_kernels
 @create_new_process_for_each_test("spawn")
 @pytest.mark.skipif(
