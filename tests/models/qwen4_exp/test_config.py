@@ -528,10 +528,7 @@ def test_hc_sp_shards_rows_keeps_small_eager_forwards_replicated(tmp_path):
     if resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
         assert graph_tokens(resolved) == 0
     else:
-        assert (
-            graph_tokens(resolved)
-            == resolved.compilation_config.max_prefill_cudagraph_capture_tokens
-            > 0
-        )
+        limit = resolved.compilation_config.max_prefill_cudagraph_capture_tokens
+        assert limit is not None and graph_tokens(resolved) == limit > 0
     eager = EngineArgs(**args, enforce_eager=True).create_engine_config()
     assert graph_tokens(eager) == 0
