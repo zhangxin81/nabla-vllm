@@ -320,8 +320,11 @@ def test_update_block_table_matches_build(
         assert meta.spec_state_indices_tensor.is_contiguous()
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
 @pytest.mark.parametrize("num_spec", [0, 2])
-def test_update_block_table_keeps_flashinfer_prefill_slots(num_spec):
+def test_update_block_table_keeps_flashinfer_prefill_slots(
+    num_spec: int, enable_prefix_caching: bool
+):
     """An in-place FlashInfer prefill gets contiguous slot ids and zeroes the
     fresh prefills' slots of its own group, not of the source group's."""
     src, dst, ref = (
@@ -330,24 +333,29 @@ def test_update_block_table_keeps_flashinfer_prefill_slots(num_spec):
     )
     if src.gdn_prefill_backend != "flashinfer":
         pytest.skip("FlashInfer GDN prefill needs a supported CUDA device")
+    for builder in (src, dst, ref):
+        builder.vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     # With spec decoding, the leading row is a spec decode. The first prefill
     # of the rest continues an earlier chunk; the others are fresh.
     batch = BatchSpec(
         seq_lens=[100, 100, 50], query_lens=[3 if num_spec else 100, 60, 50]
     )
-    common = create_common_attn_metadata(
-        batch, BLOCK_SIZE, DEVICE, arange_block_indices=True
-    )
+    common = _common_attn_metadata(ref, batch)
     other_table = common.block_table_tensor + 100
     other = common.replace(block_table_tensor=other_table)
-    kwargs: dict = {}
-    if num_spec:
-        kwargs = dict(
-            num_decode_draft_tokens_cpu=torch.tensor([2, -1, -1], dtype=torch.int32),
-            num_accepted_tokens=torch.ones(3, dtype=torch.int32),
+    if enable_prefix_caching:
+        dst.mamba_aligned_state_indices = ref.mamba_aligned_state_indices = (
+            mamba_get_block_table_tensor(
+                other_table,
+                other.seq_lens,
+                ref.kv_cache_spec,
+                True,
+                ref.num_speculative_blocks,
+            )
         )
-    source = src.build(0, common, **kwargs)
-    expected = ref.build(0, other, **kwargs)
+    draft_tokens = [2, -1, -1] if num_spec else None
+    source = _build(src, batch, draft_tokens)
+    expected = _build(ref, batch, draft_tokens, other_table)
     actual = dst.update_block_table(source, other_table, other.slot_mapping)
 
     assert actual.prefill_state_indices is not None
@@ -358,10 +366,15 @@ def test_update_block_table_keeps_flashinfer_prefill_slots(num_spec):
     torch.testing.assert_close(
         actual.prefill_fresh_state_indices, expected.prefill_fresh_state_indices
     )
+    # A fresh prefill is zeroed in its own slot of this group, a prefill that
+    # continues an earlier chunk in the null slot.
+    num_spec_decodes = 1 if num_spec else 0
     fresh_rows = [2] if num_spec else [0, 2]
-    expected_fresh = [NULL_BLOCK_ID] * (len(fresh_rows) + 1)
-    for i, row in enumerate(fresh_rows):
-        expected_fresh[i] = other_table[row, 0]
+    expected_fresh = [NULL_BLOCK_ID] * (batch.batch_size - num_spec_decodes)
+    for row in fresh_rows:
+        # With prefix caching a request's state blocks are the last ones.
+        column = (batch.seq_lens[row] - 1) // BLOCK_SIZE if enable_prefix_caching else 0
+        expected_fresh[row - num_spec_decodes] = other_table[row, column]
     torch.testing.assert_close(
         actual.prefill_fresh_state_indices,
         torch.tensor(expected_fresh, dtype=torch.int64),
