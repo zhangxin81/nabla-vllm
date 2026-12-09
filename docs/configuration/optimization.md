@@ -44,7 +44,9 @@ For Qwen3.8-Flash-Next (`qwen4_exp`) and DeepSeek-V4.1-Flash
 of about 1030 tokens, which the 1024 limit runs eager, where host launches
 dominate the step. At `--max-num-batched-tokens 8192` and
 `--max-model-len 32768`, the wider limit takes about 0.9 GiB more capture
-memory and leaves about 2.6% fewer KV cache tokens. It was measured on H100
+memory and leaves about 2.6% fewer KV cache tokens. If requests then wait
+for KV cache blocks, raise `--gpu-memory-utilization` by about 0.01 on an
+80 GB GPU to restore the KV cache size. The wider limit was measured on H100
 only; H20 and `deepseek_v41` keep 1024. Uniform decode graphs use a
 512-token budget and use the request-count grid. SM100 keeps its existing
 8192-token defaults. Explicit compilation settings take precedence.
