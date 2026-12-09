@@ -22,7 +22,6 @@ from vllm.config.cache import CacheConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.model import ModelConfig
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.kernels.linear import MarlinFP8ScaledMMLinearKernel
 from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
     TorchFP8ScaledMMLinearKernel,
 )
@@ -46,7 +45,6 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     process_fp8_input_tensor_strategy_moe,
 )
-from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 
@@ -804,41 +802,41 @@ def test_model_load_and_run(
     reason="Needs CUDA FP8 support.",
 )
 def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
-    monkeypatch, dist_init, workspace_init
+    monkeypatch, dist_init, workspace_init, default_vllm_config
 ) -> None:
     """torch._scaled_mm on CUDA rejects K or N not divisible by 16, so with the
-    kernels ahead of it disabled, down_proj with K=3080 must run on FP8 Marlin
-    instead of failing in the forward."""
+    kernels ahead of it disabled, a row-parallel layer with K=3080 runs on the
+    next kernel instead of failing in the forward."""
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.model_executor.layers.quantization import get_quantization_config
+
     monkeypatch.setenv(
         "VLLM_DISABLED_KERNELS",
         "FlashInferFP8ScaledMMLinearKernel,CutlassFP8ScaledMMLinearKernel,"
         "B12xTensorFP8ScaledMMLinearKernel",
     )
-    model, vllm_config = load_model_without_vllm_runner(
-        "Qwen/Qwen3-0.6B",
-        quantization="fp8",
-        model_config_kwargs={
-            "hf_overrides": {"num_hidden_layers": 1, "intermediate_size": 3080}
-        },
-        model_loader_cls=DummyModelLoader,
-    )
-    monkeypatch.setattr(Attention, "forward", lambda _, q, k, v: q.contiguous())
-    input_ids = torch.tensor([1, 2, 3, 4], device=DEVICE_TYPE)
-    positions = torch.arange(input_ids.numel(), device=DEVICE_TYPE)
-    with (
-        set_current_vllm_config(vllm_config),
-        set_forward_context(None, vllm_config, num_tokens=input_ids.numel()),
-    ):
-        hidden_states = model(input_ids, positions, None)
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    quant_config = get_quantization_config("fp8").from_config({"quant_method": "fp8"})
+    with torch.device("cuda"):
+        linear = RowParallelLinear(
+            3080,
+            256,
+            bias=False,
+            quant_config=quant_config,
+            return_bias=False,
+        )
+    with torch.no_grad():
+        linear.weight.copy_(torch.randn(linear.weight.shape, device="cuda"))
+        linear.weight_scale.fill_(1.0)
+    linear.quant_method.process_weights_after_loading(linear)
+
+    assert isinstance(linear.quant_method, Fp8LinearMethod)
+    assert not isinstance(linear.quant_method.fp8_linear, TorchFP8ScaledMMLinearKernel)
+    x = torch.randn(4, 3080, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        hidden_states = linear(x)
 
     assert torch.isfinite(hidden_states).all()
-    mlp = model.model.layers[0].mlp
-    assert isinstance(
-        mlp.gate_up_proj.quant_method.fp8_linear, TorchFP8ScaledMMLinearKernel
-    )
-    assert isinstance(
-        mlp.down_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-    )
 
 
 @pytest.mark.skipif(

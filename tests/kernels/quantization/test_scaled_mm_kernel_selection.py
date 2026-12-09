@@ -157,8 +157,8 @@ def test_cuda_torch_fp8_kernels_need_dims_divisible_by_16(
     torch_kernel,
 ):
     """torch._scaled_mm on CUDA rejects N or K not divisible by 16, so such
-    layers (a GDN in_proj_ba at TP4 has N=24) must fall through to Marlin
-    instead of failing at the first forward."""
+    layers (a GDN in_proj_ba at TP4 has N=24) must fall through to the next
+    kernel instead of failing at the first forward."""
     monkeypatch.setenv("VLLM_DISABLED_KERNELS", _KERNELS_BEFORE_TORCH_FP8)
     platform_mock._enum = PlatformEnum.CUDA
     torch_platform_mock.is_cpu.return_value = False
@@ -176,8 +176,14 @@ def test_cuda_torch_fp8_kernels_need_dims_divisible_by_16(
         weight_shape=weight_shape,
     )
 
-    expected = torch_kernel if torch_fits else MarlinFP8ScaledMMLinearKernel
-    assert type(kernel) is expected
+    if torch_fits:
+        assert type(kernel) is torch_kernel
+    else:
+        # Nabla prioritizes Humming over Marlin; either way, not a torch kernel.
+        assert type(kernel) in (
+            HummingFP8ScaledMMLinearKernel,
+            MarlinFP8ScaledMMLinearKernel,
+        )
 
 
 def test_is_supported_is_abstract():
