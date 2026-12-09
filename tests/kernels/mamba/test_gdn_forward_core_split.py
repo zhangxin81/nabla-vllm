@@ -22,9 +22,14 @@ Both paths are exercised through the REAL `_forward_core`:
   non-spec tokens in both paths, so it cancels out and only the recurrent split
   is compared).
 
-The Triton/FLA chunk backend is forced so the prefill-only `chunk_indices`
+The CuteDSL chunk backend is forced so the prefill-only `chunk_indices`
 must stay consistent with the rebased `cu_seqlens` (a stringent, backend
 portable check of the split wiring).
+
+A second test runs the same mixed batches through the FlashInfer prefill
+backend, which reads and writes the prefill rows' recurrent states in place
+in the cache, and compares them with the Triton/FLA backend, which gathers
+and scatters them.
 """
 
 from __future__ import annotations
@@ -38,20 +43,16 @@ import torch
 
 from vllm.platforms import current_platform
 
-if not (
-    current_platform.is_cuda() and current_platform.is_device_capability_family(100)
-):
-    pytest.skip(
-        reason="GDN _forward_core split test uses the CuteDSL prefill backend "
-        "(requires CUDA SM10x).",
-        allow_module_level=True,
-    )
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="GDN layer kernels require CUDA"
+)
 
 from tests.v1.attention.utils import (  # noqa: E402
     BatchSpec,
     create_common_attn_metadata,
     create_vllm_config,
 )
+from tests.v1.kv_connector.unit.utils import scheduler_test_model  # noqa: E402
 from vllm.config import set_current_vllm_config  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn  # noqa: E402
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (  # noqa: E402
@@ -86,20 +87,30 @@ BLOCK_SIZE = 16
 PREFIX = "model.layers.0.linear_attn"
 
 
-def _make_vllm_config():
-    # A small, ungated GDN model whose config is cached locally; only the config
-    # (scheduler/cache/compilation/hf) is used here, never the weights. Inject
-    # linear_key_head_dim=128 and request the CuteDSL prefill backend -- the
-    # supported GDN chunk kernel on Blackwell (the Triton/FLA chunk kernel is
-    # unsupported on SM10x). CuteDSL consumes chunk_indices/chunk_offsets, so
-    # this also exercises the prefill-only chunk-metadata wiring.
+def _make_vllm_config(backend):
+    # A small GDN model whose config is built locally; only the config
+    # (scheduler/cache/compilation/hf) is used here, never the weights.
     cfg = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
+        model_name=scheduler_test_model().name,
         block_size=BLOCK_SIZE,
         hf_config_override={"linear_key_head_dim": K},
     )
-    cfg.additional_config = {"gdn_prefill_backend": "cutedsl"}
+    cfg.cache_config.enable_prefix_caching = False
+    cfg.additional_config = {"gdn_prefill_backend": backend}
     return cfg
+
+
+requires_cutedsl = pytest.mark.skipif(
+    not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(100)
+    ),
+    reason="The CuteDSL GDN prefill backend requires CUDA SM10x.",
+)
+
+requires_flashinfer_gdn = pytest.mark.skipif(
+    not (current_platform.is_cuda() and current_platform.is_device_capability(90)),
+    reason="FlashInfer GDN prefill requires CUDA SM90.",
+)
 
 
 def _build_layer(
@@ -151,6 +162,7 @@ def _run_forward_core(layer, meta, mixed_qkv, b, a, num_tokens):
     return core_attn_out
 
 
+@requires_cutedsl
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("num_decodes,prefill_lens", [(3, [512, 300]), (4, [64, 5])])
 @pytest.mark.parametrize("fresh_prefill", [False, True])
@@ -162,7 +174,7 @@ def test_forward_core_split_matches_unified(
 ) -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
-    vllm_config = _make_vllm_config()
+    vllm_config = _make_vllm_config("cutedsl")
 
     # Decode-first batch: D 1-token decodes (with context), then the prefills.
     decode_seq_lens = [64] * num_decodes
@@ -301,3 +313,95 @@ def test_forward_core_split_matches_unified(
         atol = rtol = 6e-2
     torch.testing.assert_close(out_split, out_unified, atol=atol, rtol=rtol)
     torch.testing.assert_close(ssm_state_split, ssm_state_unified, atol=atol, rtol=rtol)
+
+
+@requires_flashinfer_gdn
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "num_decodes,prefill_lens",
+    # Many short prefills take FlashInfer's regular route, a few long ones its
+    # context-parallel route.
+    [(2, [13] * 48), (0, [300, 8192])],
+)
+@torch.inference_mode()
+def test_flashinfer_prefill_in_place_matches_triton(
+    state_dtype: torch.dtype, num_decodes: int, prefill_lens: list[int]
+) -> None:
+    """FlashInfer reads and writes the prefill states in place in the cache,
+    Triton/FLA gathers and scatters them.
+
+    Every other prefill is fresh: it starts from the zero state, not from the
+    stale state in its slot. The slots outside the batch, such as the null
+    slot, keep their contents.
+    """
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    batch = BatchSpec(
+        seq_lens=[64] * num_decodes
+        + [length + 37 * (i % 2) for i, length in enumerate(prefill_lens)],
+        query_lens=[1] * num_decodes + list(prefill_lens),
+    )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, device, arange_block_indices=True
+    )
+    # Block zero is the null slot, not a live request's recurrent state.
+    common = common.replace(block_table_tensor=common.block_table_tensor + 1)
+    pool_size = int(common.block_table_tensor.max().item()) + 1
+    conv_shape, ssm_shape = MambaStateShapeCalculator.gated_delta_net_state_shape(
+        1, H, HV, K, V, CONV_KERNEL, 0
+    )
+    num_tokens = batch.compute_num_tokens()
+    conv_state = torch.randn(pool_size, *conv_shape, device=device).bfloat16() * 0.05
+    ssm_state = torch.randn(pool_size, *ssm_shape, device=device).to(state_dtype)
+    ssm_state[0] = 0
+    # Slow decay, so that a stale state read by a fresh prefill shows.
+    A_log = torch.randn(HV, dtype=torch.float32, device=device) * 0.1 - 8
+    dt_bias = torch.randn_like(A_log) * 0.1
+    conv_weight = (
+        torch.randn(CONV_DIM, 1, CONV_KERNEL, dtype=torch.bfloat16, device=device) * 0.1
+    )
+    conv_bias = torch.randn(CONV_DIM, dtype=torch.bfloat16, device=device) * 0.1
+    mixed_qkv = torch.randn(num_tokens, CONV_DIM, device=device).bfloat16() * 0.1
+    a = torch.randn(num_tokens, HV, dtype=torch.bfloat16, device=device) * 0.1
+    b = torch.randn_like(a) * 0.1
+
+    results = []
+    for backend in ("triton", "flashinfer"):
+        vllm_config = _make_vllm_config(backend)
+        vllm_config.cache_config.mamba_ssm_cache_dtype = (
+            "float32" if state_dtype == torch.float32 else "bfloat16"
+        )
+        builder = GDNAttentionMetadataBuilder(
+            MambaSpec(
+                block_size=BLOCK_SIZE,
+                shapes=(conv_shape, ssm_shape),
+                dtypes=(torch.bfloat16, state_dtype),
+            ),
+            [PREFIX],
+            vllm_config,
+            device,
+        )
+        assert builder.gdn_prefill_backend == backend
+        with set_current_vllm_config(vllm_config):
+            meta = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        layer = _build_layer(
+            vllm_config,
+            conv_state.clone(),
+            ssm_state.clone(),
+            A_log,
+            dt_bias,
+            conv_weight,
+            conv_bias,
+        )
+        out = _run_forward_core(layer, meta, mixed_qkv, b, a, num_tokens)
+        results.append((out, *layer.kv_cache))
+
+    (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
+    atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(conv, conv_ref, atol=0, rtol=0)
+    assert meta.non_spec_state_indices_tensor is not None
+    in_batch = torch.zeros(ssm.shape[0], dtype=torch.bool, device=device)
+    in_batch[meta.non_spec_state_indices_tensor.long()] = True
+    torch.testing.assert_close(ssm[in_batch], ssm_ref[in_batch], atol=atol, rtol=rtol)
+    assert torch.equal(ssm[~in_batch], ssm_state[~in_batch])

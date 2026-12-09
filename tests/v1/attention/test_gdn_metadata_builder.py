@@ -26,7 +26,10 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
     plan_flashinfer_checkpoints,
 )
-from vllm.v1.attention.backends.utils import mamba_get_block_table_tensor
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    mamba_get_block_table_tensor,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
 
 BLOCK_SIZE = 16
@@ -175,12 +178,14 @@ def _create_gdn_builder(
     num_speculative_tokens: int = 0,
     full_cuda_graph: bool = False,
     adaptive_verification: bool = False,
+    gdn_prefill_backend: str = "triton",
 ) -> GDNAttentionMetadataBuilder:
     """Create a GDNAttentionMetadataBuilder with minimal config."""
     vllm_config = create_vllm_config(
         model_name=scheduler_test_model().name,
         block_size=BLOCK_SIZE,
     )
+    vllm_config.additional_config = {"gdn_prefill_backend": gdn_prefill_backend}
     vllm_config.compilation_config.cudagraph_mode = (
         CUDAGraphMode.FULL_AND_PIECEWISE if full_cuda_graph else CUDAGraphMode.NONE
     )
@@ -313,6 +318,54 @@ def test_update_block_table_matches_build(
     if meta.is_spec_prefix_contiguous:
         assert meta.spec_state_indices_tensor is not None
         assert meta.spec_state_indices_tensor.is_contiguous()
+
+
+@pytest.mark.parametrize("num_spec", [0, 2])
+def test_update_block_table_keeps_flashinfer_prefill_slots(num_spec):
+    """An in-place FlashInfer prefill gets contiguous slot ids and zeroes the
+    fresh prefills' slots of its own group, not of the source group's."""
+    src, dst, ref = (
+        _create_gdn_builder(num_spec, gdn_prefill_backend="flashinfer")
+        for _ in range(3)
+    )
+    if src.gdn_prefill_backend != "flashinfer":
+        pytest.skip("FlashInfer GDN prefill needs a supported CUDA device")
+    # With spec decoding, the leading row is a spec decode. The first prefill
+    # of the rest continues an earlier chunk; the others are fresh.
+    batch = BatchSpec(
+        seq_lens=[100, 100, 50], query_lens=[3 if num_spec else 100, 60, 50]
+    )
+    common = create_common_attn_metadata(
+        batch, BLOCK_SIZE, DEVICE, arange_block_indices=True
+    )
+    other_table = common.block_table_tensor + 100
+    other = common.replace(block_table_tensor=other_table)
+    kwargs: dict = {}
+    if num_spec:
+        kwargs = dict(
+            num_decode_draft_tokens_cpu=torch.tensor([2, -1, -1], dtype=torch.int32),
+            num_accepted_tokens=torch.ones(3, dtype=torch.int32),
+        )
+    source = src.build(0, common, **kwargs)
+    expected = ref.build(0, other, **kwargs)
+    actual = dst.update_block_table(source, other_table, other.slot_mapping)
+
+    assert actual.prefill_state_indices is not None
+    assert actual.prefill_state_indices.is_contiguous()
+    torch.testing.assert_close(
+        actual.prefill_state_indices, expected.prefill_state_indices
+    )
+    torch.testing.assert_close(
+        actual.prefill_fresh_state_indices, expected.prefill_fresh_state_indices
+    )
+    fresh_rows = [2] if num_spec else [0, 2]
+    expected_fresh = [NULL_BLOCK_ID] * (len(fresh_rows) + 1)
+    for i, row in enumerate(fresh_rows):
+        expected_fresh[i] = other_table[row, 0]
+    torch.testing.assert_close(
+        actual.prefill_fresh_state_indices,
+        torch.tensor(expected_fresh, dtype=torch.int64),
+    )
 
 
 def test_has_initial_state_after_reclassification():

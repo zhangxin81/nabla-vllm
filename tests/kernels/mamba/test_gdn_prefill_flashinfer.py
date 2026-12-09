@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
+
 import pytest
 import torch
 
@@ -227,3 +229,88 @@ def test_flashinfer_checkpoints_export_the_state_at_each_offset(use_cp, ssm_dtyp
     untouched = [i for i in range(num_blocks) if i not in written]
     assert not ssm_state[untouched].any()
     assert not conv_state[untouched].any()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90),
+    reason="The state pool of FlashInfer GDN prefill is exercised on SM90.",
+)
+@pytest.mark.parametrize("use_cp", [True, False])
+@pytest.mark.parametrize("ssm_dtype", [torch.float32, torch.bfloat16])
+def test_flashinfer_state_pool_matches_gathered_rows(use_cp, ssm_dtype):
+    """The pool-indexed call reads and writes the rows a gather/scatter would.
+
+    Every other sequence is fresh: it starts from the zero state although its
+    slot holds a stale state, which the caller zeroes first. The slots outside
+    the batch keep their contents.
+    """
+    torch.manual_seed(0)
+    device = "cuda"
+    num_qk_heads, num_v_heads, head_dim = 2, 4, 128
+    query_lens = [200, 50, 300, 64]
+    slots = [3, 5, 6, 7]
+    fresh = [False, True, False, True]
+    num_blocks = 9
+    num_tokens = sum(query_lens)
+    q = F.normalize(
+        torch.randn(1, num_tokens, num_qk_heads, head_dim, device=device), dim=-1
+    ).bfloat16()
+    k = F.normalize(
+        torch.randn(1, num_tokens, num_qk_heads, head_dim, device=device), dim=-1
+    ).bfloat16()
+    v = torch.randn(1, num_tokens, num_v_heads, head_dim, device=device).bfloat16()
+    g = F.logsigmoid(torch.randn(1, num_tokens, num_v_heads, device=device)).exp()
+    beta = torch.sigmoid(torch.randn(1, num_tokens, num_v_heads, device=device))
+    pool = torch.randn(num_blocks, num_v_heads, head_dim, head_dim, device=device).to(
+        ssm_dtype
+    )
+    cu_seqlens = torch.tensor(
+        [0] + list(itertools.accumulate(query_lens)), device=device
+    )
+
+    # Reference: the gathered rows, with a zero state for the fresh sequences.
+    initial_state = pool[slots].clone().float()
+    for i, is_fresh in enumerate(fresh):
+        if is_fresh:
+            initial_state[i] = 0
+    expected, expected_state = fi_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        use_cp=use_cp,
+    )
+
+    zero_rows = torch.tensor(
+        [slot if is_fresh else NULL_BLOCK_ID for slot, is_fresh in zip(slots, fresh)],
+        device=device,
+    )
+    pool.index_fill_(0, zero_rows, 0)
+    outside = torch.ones(num_blocks, dtype=torch.bool, device=device)
+    outside[slots] = False
+    outside_rows = pool[outside].clone()
+    out, final_state = fi_chunk_gated_delta_rule(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        use_cp=use_cp,
+        state_indices=torch.tensor(slots, device=device, dtype=torch.int32),
+    )
+
+    assert final_state is pool
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(
+        pool[slots].float(), expected_state.to(ssm_dtype).float(), atol=0, rtol=0
+    )
+    assert torch.equal(pool[outside], outside_rows)

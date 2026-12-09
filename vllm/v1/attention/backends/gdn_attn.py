@@ -38,6 +38,13 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
 
 
+def _fresh_prefill_state_indices(
+    state_indices: torch.Tensor, has_initial_state: torch.Tensor
+) -> torch.Tensor:
+    """The slots an in-place FlashInfer prefill zeroes before it runs."""
+    return torch.where(has_initial_state, NULL_BLOCK_ID, state_indices).long()
+
+
 def plan_flashinfer_checkpoints(
     offsets: list[int], query_lens: list[int]
 ) -> tuple[int, list[int], list[int]]:
@@ -138,6 +145,9 @@ class GDNAttentionMetadata:
     prefill_query_start_loc: torch.Tensor | None = None
     prefill_state_indices: torch.Tensor | None = None
     prefill_has_initial_state: torch.Tensor | None = None
+    # Cache rows zeroed before an in-place prefill: a fresh prefill's own
+    # slot, the null slot for the others.
+    prefill_fresh_state_indices: torch.Tensor | None = None
 
     # The following attributes are for triton implementation of causal_conv1d
     nums_dict: dict | None = None
@@ -538,6 +548,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         prefill_query_start_loc: torch.Tensor | None = None
         prefill_state_indices: torch.Tensor | None = None
         prefill_has_initial_state: torch.Tensor | None = None
+        prefill_fresh_state_indices: torch.Tensor | None = None
         if num_prefills > 0:
             # In a mixed non-spec batch, decodes are peeled off to the recurrent
             # kernel (decode-first front slice), so build chunk metadata from the
@@ -582,6 +593,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_has_initial_state = has_initial_state[num_decodes:]
             else:
                 prefill_has_initial_state = has_initial_state
+            if self.gdn_prefill_backend == "flashinfer":
+                assert prefill_state_indices is not None
+                # FlashInfer requires contiguous slot ids.
+                prefill_state_indices = prefill_state_indices.contiguous()
+                prefill_fresh_state_indices = _fresh_prefill_state_indices(
+                    prefill_state_indices, prefill_has_initial_state
+                )
         else:
             has_initial_state = None
 
@@ -695,6 +713,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             prefill_query_start_loc=prefill_query_start_loc,
             prefill_state_indices=prefill_state_indices,
             prefill_has_initial_state=prefill_has_initial_state,
+            prefill_fresh_state_indices=prefill_fresh_state_indices,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
             spec_state_indices_tensor=spec_state_indices_tensor,
@@ -774,6 +793,16 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_indices = blk_table[masks, : self.num_spec + 1]
             non_spec_indices = prefill_indices = blk_table[~masks, 0]
 
+        fresh_indices = m.prefill_fresh_state_indices
+        if prefill_indices is not None and self.gdn_prefill_backend == "flashinfer":
+            # FlashInfer requires contiguous slot ids, and a fresh prefill is
+            # zeroed in this group's slot, not in the source group's.
+            assert m.prefill_has_initial_state is not None
+            prefill_indices = prefill_indices.contiguous()
+            fresh_indices = _fresh_prefill_state_indices(
+                prefill_indices, m.prefill_has_initial_state
+            )
+
         if self._stage_spec_decode(
             m.num_prefills, m.num_decodes, m.num_spec_decodes, m.num_spec_decode_tokens
         ):
@@ -799,6 +828,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_state_indices_tensor=spec_indices,
             non_spec_state_indices_tensor=non_spec_indices,
             prefill_state_indices=prefill_indices,
+            prefill_fresh_state_indices=fresh_indices,
             checkpoint=checkpoint,
         )
 
