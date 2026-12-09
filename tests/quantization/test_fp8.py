@@ -808,7 +808,6 @@ def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
     kernels ahead of it disabled, a row-parallel layer with K=3080 runs on the
     next kernel instead of failing in the forward."""
     from vllm.model_executor.layers.linear import RowParallelLinear
-    from vllm.model_executor.layers.quantization import get_quantization_config
 
     monkeypatch.setenv(
         "VLLM_DISABLED_KERNELS",
@@ -816,7 +815,7 @@ def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
         "B12xTensorFP8ScaledMMLinearKernel",
     )
     default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
-    quant_config = get_quantization_config("fp8").from_config({"quant_method": "fp8"})
+    quant_config = Fp8Config()
     with torch.device("cuda"):
         linear = RowParallelLinear(
             3080,
