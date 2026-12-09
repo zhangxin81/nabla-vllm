@@ -822,6 +822,7 @@ def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
             256,
             bias=False,
             quant_config=quant_config,
+            params_dtype=torch.bfloat16,
             return_bias=False,
         )
     with torch.no_grad():
