@@ -41,6 +41,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn_module
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
@@ -138,6 +139,7 @@ def _build_layer(
     for name in (
         "rearrange_mixed_qkv",
         "_forward_core",
+        "_forward_flashinfer_prefill",
     ):
         setattr(
             layer,
@@ -325,7 +327,10 @@ def test_forward_core_split_matches_unified(
 )
 @torch.inference_mode()
 def test_flashinfer_prefill_in_place_matches_triton(
-    state_dtype: torch.dtype, num_decodes: int, prefill_lens: list[int]
+    state_dtype: torch.dtype,
+    num_decodes: int,
+    prefill_lens: list[int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """FlashInfer reads and writes the prefill states in place in the cache,
     Triton/FLA gathers and scatters them.
@@ -365,8 +370,25 @@ def test_flashinfer_prefill_in_place_matches_triton(
     a = torch.randn(num_tokens, HV, dtype=torch.bfloat16, device=device) * 0.1
     b = torch.randn_like(a) * 0.1
 
+    state_copies = {"gather": 0, "scatter": 0}
+    gather, scatter = gdn_module.gather_initial_states, gdn_module.scatter_states
+
+    def counting(name, original):
+        def wrapper(*args, **kwargs):
+            state_copies[name] += 1
+            return original(*args, **kwargs)
+
+        return wrapper
+
     results = []
     for backend in ("triton", "flashinfer"):
+        if backend == "flashinfer":
+            monkeypatch.setattr(
+                gdn_module, "gather_initial_states", counting("gather", gather)
+            )
+            monkeypatch.setattr(
+                gdn_module, "scatter_states", counting("scatter", scatter)
+            )
         vllm_config = _make_vllm_config(backend)
         vllm_config.cache_config.mamba_ssm_cache_dtype = (
             "float32" if state_dtype == torch.float32 else "bfloat16"
@@ -396,6 +418,7 @@ def test_flashinfer_prefill_in_place_matches_triton(
         out = _run_forward_core(layer, meta, mixed_qkv, b, a, num_tokens)
         results.append((out, *layer.kv_cache))
 
+    assert state_copies == {"gather": 0, "scatter": 0}
     (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
     atol = rtol = 2e-2 if state_dtype == torch.float32 else 6e-2
     torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
