@@ -321,18 +321,24 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
 # --- Sampler row widths: oversized lists are rejected before the engine ----
 
 
-def _generation_processor(vocab_size: int, eos_token_id: int | None = None) -> Mock:
-    processor = Mock(spec=InputProcessor)
-    processor.tokenizer = None
-    processor.generation_config_fields = {}
-    processor.renderer = Mock()
-    processor.renderer.get_eos_token_id.return_value = eos_token_id
-    processor.vllm_config = Mock()
-    processor.model_config = Mock(
-        max_model_len=2048, is_diffusion=False, return_sampling_mask=False
+def _generation_processor(vocab_size: int, eos_token_id: int | None = None):
+    model_config = Mock(
+        max_model_len=2048,
+        max_logprobs=20,
+        logits_processors=None,
+        is_diffusion=False,
+        return_sampling_mask=False,
     )
-    processor.model_config.get_vocab_size.return_value = vocab_size
-    return processor
+    model_config.get_vocab_size.return_value = vocab_size
+    model_config.try_get_generation_config.return_value = {}
+    config = Mock(
+        model_config=model_config,
+        speculative_config=None,
+        structured_outputs_config=None,
+    )
+    renderer = Mock(tokenizer=None)
+    renderer.get_eos_token_id.return_value = eos_token_id
+    return InputProcessor(config, renderer, mm_registry=Mock())
 
 
 def _admit(processor: Mock, params: SamplingParams):
