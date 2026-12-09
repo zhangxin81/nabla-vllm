@@ -30,7 +30,8 @@ def _normalize_messages(
     messages: list[ChatCompletionMessageParam],
 ) -> list[dict[str, Any]]:
     # vLLM additions to the reference: Responses API part types, image_pil,
-    # tool_reference, and ValueError (400) instead of the reference's asserts.
+    # refusal, tool_reference, and ValueError (400) instead of the reference's
+    # asserts.
     # A tool_reference renders as the tool name; `_add_updated_tool_schemas`
     # lists the referenced tools after the user turn.
     result: list[dict[str, Any]] = []
@@ -48,6 +49,15 @@ def _normalize_messages(
         if "reasoning" in message:
             message["reasoning_content"] = message["reasoning"]
         _reject_image_placeholder(message.get("reasoning_content"))
+        # As in the shared chat parser, a refusal replaces empty assistant content.
+        refusal = message.get("refusal")
+        if (
+            role == "assistant"
+            and isinstance(refusal, str)
+            and refusal
+            and not message.get("content")
+        ):
+            message["content"] = [{"type": "refusal", "refusal": refusal}]
         content = message.get("content")
         if isinstance(content, str):
             _reject_image_placeholder(content)
@@ -59,6 +69,9 @@ def _normalize_messages(
                 if part_type in ("text", "input_text", "output_text"):
                     _reject_image_placeholder(block.get("text"))
                     parts.append(block.get("text", ""))
+                elif part_type == "refusal":
+                    _reject_image_placeholder(block.get("refusal"))
+                    parts.append(block.get("refusal", ""))
                 elif part_type in (
                     "image_url",
                     "input_image",
