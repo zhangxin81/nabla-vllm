@@ -336,6 +336,9 @@ def _generation_processor(vocab_size: int, eos_token_id: int | None = None):
         logits_processors=None,
         is_diffusion=False,
         return_sampling_mask=False,
+        runner_type="generate",
+        supports_multimodal_inputs=False,
+        enable_trace_replay=False,
     )
     model_config.get_vocab_size.return_value = vocab_size
     model_config.try_get_generation_config.return_value = {}
@@ -343,7 +346,10 @@ def _generation_processor(vocab_size: int, eos_token_id: int | None = None):
         model_config=model_config,
         speculative_config=None,
         structured_outputs_config=None,
+        watermark_config=None,
+        reasoning_config=None,
     )
+    config._check_supports_watermarking.return_value = False
     renderer = Mock(tokenizer=None)
     renderer.get_eos_token_id.return_value = eos_token_id
     return InputProcessor(config, renderer, mm_registry=Mock())
