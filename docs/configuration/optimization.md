@@ -259,15 +259,16 @@ gather and scatter cost more than the sharded kernels save when a forward
 carries few tokens, so a forward with fewer than 20 tokens keeps the HC rows
 replicated and all-reduces the attention and MoE outputs instead.
 
-An eager forward has a second limit. Below about 6K tokens it is bound by its
-host launches (about 147 ms per target forward on H100 at TP4): the GPU time
-the sharded kernels save does not reach the step time, while their extra
-launches do. Such a forward keeps the rows replicated as well. A forward
-replayed from a CUDA graph is not host-bound and shards from 20 tokens. With
-the default CUDA graph settings on H100, batches of up to 1024 tokens are
-replayed from a CUDA graph and larger batches run eagerly, so in serving the
-rows are sharded for decode and verify steps and for prefill batches of at
-least 6144 tokens.
+An eager forward has a second limit. Below 6144 tokens it is bound by its
+host launches (134–149 ms per target forward on H100 at TP4), and sharding the
+rows adds launches without reliably lowering the GPU time: a 1025-row prefill
+batch takes 6% longer and a 4096-row one 7.5% longer. Such a forward keeps the
+rows replicated as well. A forward replayed from a CUDA graph is not host-bound
+and shards from 20 tokens. A prefill batch is replayed from a CUDA graph when
+it has at most `max_prefill_cudagraph_capture_tokens` tokens; larger ones run
+eagerly. So in serving the rows are sharded for decode and verify steps, for
+prefill batches that a CUDA graph replays, and for prefill batches of at least
+6144 tokens.
 
 On 4×H100 at TP4 with MTP (4 draft tokens) and FP8 KV, one model step takes
 this long with `--enable-hc-sp`, relative to a run without it:
