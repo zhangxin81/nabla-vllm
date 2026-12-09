@@ -318,6 +318,81 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
     assert params.all_stop_token_ids == {7, 9, 42}
 
 
+# --- Sampler row widths: oversized lists are rejected before the engine ----
+
+
+def _generation_processor(vocab_size: int, eos_token_id: int | None = None) -> Mock:
+    processor = Mock(spec=InputProcessor)
+    processor.tokenizer = None
+    processor.generation_config_fields = {}
+    processor.renderer = Mock()
+    processor.renderer.get_eos_token_id.return_value = eos_token_id
+    processor.vllm_config = Mock()
+    processor.model_config = Mock(
+        max_model_len=2048, is_diffusion=False, return_sampling_mask=False
+    )
+    processor.model_config.get_vocab_size.return_value = vocab_size
+    return processor
+
+
+def _admit(processor: Mock, params: SamplingParams):
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    return InputProcessor.process_inputs(
+        processor, "req", prompt, params, ("generate",)
+    )
+
+
+def _sized(field: str, size: int) -> list[int] | dict[int, float]:
+    if field == "allowed_token_ids":
+        return list(range(size))
+    return {i: 1.0 for i in range(size)}
+
+
+@pytest.mark.parametrize("field", ["allowed_token_ids", "logit_bias"])
+def test_sampler_row_width_overflow_rejected_before_engine_submission(field: str):
+    """Lists wider than the per-request sampler row are rejected at admission.
+
+    The sampler raises a bare `ValueError` for them, which kills EngineCore.
+    """
+    processor = _generation_processor(vocab_size=65536)
+
+    with pytest.raises(VLLMValidationError, match="max size") as exc_info:
+        _admit(processor, SamplingParams(**{field: _sized(field, 1025)}))
+
+    assert exc_info.value.parameter == field
+    assert exc_info.value.value == 1025
+
+    request = _admit(processor, SamplingParams(**{field: _sized(field, 1024)}))
+    assert getattr(request.sampling_params, field) == _sized(field, 1024)
+
+
+def test_stop_token_ids_overflow_after_eos_merge_rejected_before_engine_submission():
+    """The stop-ID row is filled only when `min_tokens > 0`, after EOS is merged."""
+    processor = _generation_processor(vocab_size=65536, eos_token_id=2)
+    # 128 user IDs that exclude EOS, so the merged set holds 129.
+    stop_token_ids = list(range(3, 131))
+
+    with pytest.raises(VLLMValidationError, match="stop token IDs") as exc_info:
+        _admit(
+            processor,
+            SamplingParams(stop_token_ids=stop_token_ids, min_tokens=1),
+        )
+
+    assert exc_info.value.parameter == "stop_token_ids"
+    assert exc_info.value.value == 129
+
+    # One fewer user ID leaves room for EOS.
+    request = _admit(
+        processor,
+        SamplingParams(stop_token_ids=stop_token_ids[:127], min_tokens=1),
+    )
+    assert len(request.sampling_params.all_stop_token_ids) == 128
+
+    # Without min_tokens the row is never filled, so the same IDs are accepted.
+    request = _admit(processor, SamplingParams(stop_token_ids=stop_token_ids))
+    assert request.sampling_params.all_stop_token_ids == set(stop_token_ids) | {2}
+
+
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------
 
 
