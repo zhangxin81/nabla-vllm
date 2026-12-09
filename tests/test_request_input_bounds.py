@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Protocol
 from unittest.mock import Mock
 
@@ -31,12 +32,19 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import embeds_input, mm_input
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.sampling_params import BeamSearchParams
+from vllm.sampling_params import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+    BeamSearchParams,
+)
 from vllm.tokenizers import (
     deepseek_v4_encoding,
     deepseek_v32_encoding,
     deepseek_v41_encoding,
 )
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -397,6 +405,52 @@ def test_stop_token_ids_overflow_after_eos_merge_rejected_before_engine_submissi
     # Without min_tokens the row is never filled, so the same IDs are accepted.
     request = _admit(processor, SamplingParams(stop_token_ids=stop_token_ids))
     assert request.sampling_params.all_stop_token_ids == set(stop_token_ids) | {2}
+
+
+def test_engine_core_admission_rejects_oversized_sampler_lists():
+    """EngineCore checks the limits itself, before touching any engine state."""
+    core = EngineCore.__new__(EngineCore)
+    core.mm_receiver_cache = None
+    core.vllm_config = Mock(watermark_config=None)
+    request = EngineCoreRequest(
+        request_id="req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(allowed_token_ids=list(range(1025))),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match="parameter=allowed_token_ids"):
+        core.preprocess_add_request(request)
+
+
+@pytest.mark.parametrize(
+    ("field", "size", "min_tokens", "rejected"),
+    [
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS, 0, False),
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS + 1, 0, True),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS, 0, False),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS + 1, 0, True),
+        # min_tokens buffers the stop token IDs plus EOS, and only it does.
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS - 1, 1, False),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 1, True),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 0, False),
+    ],
+)
+def test_sampler_limits(field, size, min_tokens, rejected):
+    """The EngineCore admission check matches the sampler's row widths."""
+    ids = list(range(size))
+    value = dict.fromkeys(ids, 1.0) if field == "logit_bias" else ids
+    params = SamplingParams(**{field: value}, min_tokens=min_tokens)
+    params.update_from_generation_config({}, eos_token_id=size)
+
+    error = pytest.raises(VLLMValidationError, match=f"parameter={field}")
+    with error if rejected else nullcontext():
+        params.validate_sampler_limits()
 
 
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------

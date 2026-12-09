@@ -936,6 +936,28 @@ class SamplingParams(
             model_config, structured_outputs_config, tokenizer
         )
 
+    def validate_sampler_limits(self) -> None:
+        """Reject token ID lists that overflow the sampler's per-request buffers."""
+        for param, ids, limit in (
+            ("allowed_token_ids", self.allowed_token_ids, MAX_NUM_ALLOWED_TOKEN_IDS),
+            ("logit_bias", self.logit_bias, MAX_NUM_LOGIT_BIAS_TOKENS),
+        ):
+            if ids and len(ids) > limit:
+                raise VLLMValidationError(
+                    f"Too many {param}: {len(ids)}. The max number is {limit}.",
+                    parameter=param,
+                    value=len(ids),
+                )
+        # min_tokens masks every stop token ID, EOS token IDs included.
+        num_stop_ids = len(self._all_stop_token_ids)
+        if self.min_tokens > 0 and num_stop_ids > MAX_NUM_STOP_TOKEN_IDS:
+            raise VLLMValidationError(
+                f"min_tokens supports at most {MAX_NUM_STOP_TOKEN_IDS} stop token "
+                f"IDs, EOS token IDs included; got {num_stop_ids}.",
+                parameter="stop_token_ids",
+                value=num_stop_ids,
+            )
+
     def _validate_logprobs(self, model_config: ModelConfig) -> None:
         max_logprobs = model_config.max_logprobs
         if max_logprobs == -1:
