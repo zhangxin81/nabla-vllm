@@ -114,11 +114,10 @@ class SamplingStates:
         do_top_p = np.any(top_p_np != 1.0)
         top_k = self.top_k.gpu[expanded_idx_mapping] if do_top_k else None
         top_p = self.top_p.gpu[expanded_idx_mapping] if do_top_p else None
-        return (
-            top_k,
-            top_p,
-            do_top_k and not do_top_p and qrita_is_faster(top_k_np, self.vocab_size),
+        use_qrita = qrita_is_faster(
+            top_k_np, top_p_np, self.temperature.np[idx_mapping_np], self.vocab_size
         )
+        return top_k, top_p, use_qrita
 
     def apply_top_k_top_p(
         self,

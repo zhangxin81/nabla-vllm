@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
-import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -24,43 +23,46 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# The Qrita kernel is the faster top-k/top-p kernel only for a batch with no top-p, a
-# top-k of at least 257 on every row, and certain numbers of rows. On H100 the time of
-# both kernels steps at every 132 rows; the Qrita kernel starts each step behind and
-# draws ahead as rows are added. The ranges below are the numbers of rows, measured on
-# H100 with Zipf-distributed logits, at which it took at most 0.95x the exact kernel's
-# time for every top-k from 257 up to the entry's limit. Below 257 the exact kernel is
-# 1.3x to 4x faster. With a top-p on any row the Qrita kernel is at times off the
-# reference cut and takes 0.97x to 5.5x the exact kernel's time, so it is never used.
+# The Qrita kernel is the faster top-k/top-p kernel on H100 for one kind of batch:
+# no row has a top-p, and a row has a top-k above 256, below the vocab size, and a
+# temperature below 0.5. There it takes 0.05x to 0.56x of the exact kernel's time. The
+# exact kernel keeps up to 256 logits per row through its levels; a larger top-k goes
+# to its histogram rounds, which take a slow path when the row's logits span more than
+# about 272 nats. The logits of the model measured span 28 to 48 nats, so that starts
+# below a temperature of 0.2; 0.5 leaves a margin for a model with a wider span.
+# Every other batch goes to the exact kernel, which takes 0.07x to 0.92x of the Qrita
+# kernel's time with a top-k of at most 256 or with a top-p (where the Qrita kernel is
+# also at times off the reference cut), and 0.27x to 0.75x with a larger top-k at a
+# temperature of 0.2 or more.
 QRITA_MIN_TOP_K = 257
-_QRITA_ROWS = {
-    # (vocab_size, max top-k): inclusive ranges of rows, in rising top-k limit
-    (129280, 1500): ((64, 132), (192, math.inf)),
-    (129280, 5000): ((96, 132), (224, 264), (336, 396), (464, math.inf)),
-    (151936, 1500): ((96, 132), (224, 264), (336, 396), (464, math.inf)),
-}
+QRITA_MAX_TEMPERATURE = 0.5
 
 
 @functools.lru_cache(maxsize=1)
 def _qrita_route_measured() -> bool:
-    """Whether this is a GPU the row ranges were measured on: an SM90 GPU with
-    132 SMs (H100)."""
+    """Whether this is a GPU the kernels were compared on: an SM90 GPU with 132
+    SMs (H100)."""
     return (
         current_platform.is_device_capability(90)
         and current_platform.num_compute_units() == 132
     )
 
 
-def qrita_is_faster(top_k: np.ndarray, vocab_size: int) -> bool:
-    """Whether the Qrita kernel is the faster top-k/top-p kernel for a batch
-    with no top-p whose per-row top-k is `top_k` (one entry per row)."""
-    if not _qrita_route_measured() or top_k.min() < QRITA_MIN_TOP_K:
+def qrita_is_faster(
+    top_k: np.ndarray, top_p: np.ndarray, temperature: np.ndarray, vocab_size: int
+) -> bool:
+    """Whether the Qrita kernel is the faster top-k/top-p kernel for a batch with
+    the per-row `top_k`, `top_p` and `temperature` (one entry per row)."""
+    if not _qrita_route_measured() or np.any(top_p < 1.0):
         return False
-    rows = len(top_k)
-    for (vocab, max_top_k), row_ranges in _QRITA_ROWS.items():
-        if vocab == vocab_size and top_k.max() <= max_top_k:
-            return any(low <= rows <= high for low, high in row_ranges)
-    return False
+    return bool(
+        np.any(
+            (top_k >= QRITA_MIN_TOP_K)
+            & (top_k < vocab_size)
+            & (temperature > 0.0)
+            & (temperature < QRITA_MAX_TEMPERATURE)
+        )
+    )
 
 
 def register_top_k_top_p_warmups() -> None:
@@ -259,9 +261,8 @@ def apply_top_k_top_p(
 ) -> torch.Tensor:
     """Apply top-k and/or top-p masking to logits.
 
-    `use_qrita` must be True only if no row has a top-p and every row has an
-    active top-k, as the Qrita kernel is then run without its split top-p
-    pipeline.
+    `use_qrita` must be True only if no row has a top-p, as the Qrita kernel is
+    then run without its split top-p pipeline.
     """
     if p is None and k is None:
         return logits

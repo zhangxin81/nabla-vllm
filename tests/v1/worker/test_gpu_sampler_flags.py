@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import math
 from collections.abc import Sequence
 from types import SimpleNamespace
 
@@ -88,36 +87,60 @@ def test_logits_processing_cache_matches_request_features(
     assert sampler.may_mask_logits[3] == may_mask
 
 
-def test_uniform_mid_top_k_uses_qrita(monkeypatch):
-    """The Qrita kernel is chosen only when the batch has a number of rows in the
-    measured ranges and every row asks for a top-k of 257 to 1500 without a top-p."""
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.1)] * 3, True, id="large-k-cold"
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.1), SamplingParams(top_k=20)],
+            True,
+            id="one-such-row",
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.5)], False, id="temperature-0.5"
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.7)], False, id="temperature-0.7"
+        ),
+        pytest.param([SamplingParams(top_k=1000)], False, id="temperature-1"),
+        pytest.param([SamplingParams(top_k=1000, temperature=0.0)], False, id="greedy"),
+        pytest.param(
+            [SamplingParams(top_k=256, temperature=0.1)], False, id="top-k-256"
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.1, top_p=0.9)],
+            False,
+            id="top-p",
+        ),
+        pytest.param(
+            [
+                SamplingParams(top_k=1000, temperature=0.7),
+                SamplingParams(top_k=20, temperature=0.1),
+            ],
+            False,
+            id="top-k-and-temperature-on-different-rows",
+        ),
+    ],
+)
+def test_qrita_route_from_sampling_params(
+    params: list[SamplingParams], expected: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """The Qrita kernel is chosen for a batch with no top-p where a request has a
+    top-k above 256 and a temperature above 0 and below 0.5."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    monkeypatch.setattr(
-        topk_topp_sampler, "_QRITA_ROWS", {(32000, 1500): ((4, math.inf),)}
-    )
     monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: True)
     sampler = _make_sampler(vocab_size=32000)
-    sampler.add_request(0, SamplingParams(top_k=1000))
-    sampler.add_request(1, SamplingParams(top_k=500))
-    sampler.add_request(2, SamplingParams(top_k=1000))
-    sampler.add_request(3, SamplingParams(top_k=1000))
+    for req_idx, sampling_params in enumerate(params):
+        sampler.add_request(req_idx, sampling_params)
     states = sampler.sampling_states
     states.apply_staged_writes()
 
-    def use_qrita(idx: list[int]) -> bool:
-        idx_np = np.array(idx, dtype=np.int32)
-        idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
-        return states.get_top_k_top_p(idx_gpu, idx_np)[2]
-
-    assert use_qrita([0, 1, 2, 3])
-    assert not use_qrita([0, 1, 2])
-    sampler.add_request(3, SamplingParams(top_k=1000, top_p=0.9))
-    states.apply_staged_writes()
-    assert not use_qrita([0, 1, 2, 3])
-    sampler.add_request(3, SamplingParams(top_k=20))
-    states.apply_staged_writes()
-    assert not use_qrita([0, 1, 2, 3])
+    idx_np = np.arange(len(params), dtype=np.int32)
+    idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
+    assert states.get_top_k_top_p(idx_gpu, idx_np)[2] is expected
 
 
 def test_logits_processing_cache_is_overwritten_when_slot_is_reused():

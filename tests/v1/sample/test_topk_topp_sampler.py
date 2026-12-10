@@ -1143,6 +1143,7 @@ class TestTritonTopkTopp:
         batch, vocab = 256, 32000
         source = torch.randn(batch, vocab, generator=self.generator)
         k = torch.full((batch,), 1000, dtype=torch.int32)
+        k[0] = vocab  # a row without a top-k
         actual = apply_top_k_top_p(source.clone(), k, None, use_qrita=True)
         assert calls == [{"has_topp_only_rows": False}]
         reference = apply_top_k_top_p_pytorch(source.clone(), k, None)
@@ -1185,47 +1186,53 @@ class TestTritonTopkTopp:
 
 
 @pytest.mark.parametrize(
-    ("top_k", "vocab_size", "measured", "expected"),
+    ("top_k", "top_p", "temperature", "measured", "expected"),
     [
-        (np.full(224, 1000), 151936, True, True),
-        (np.full(224, 257), 151936, True, True),
-        (np.full(224, 1500), 151936, True, True),
-        (np.full(96, 1000), 151936, True, True),
-        (np.full(336, 1000), 151936, True, True),
-        (np.full(2048, 1000), 151936, True, True),
-        (np.full(95, 1000), 151936, True, False),
-        (np.full(223, 1000), 151936, True, False),
-        (np.full(265, 1000), 151936, True, False),
-        (np.full(400, 1000), 151936, True, False),
-        (np.full(224, 256), 151936, True, False),
-        (np.full(224, 1501), 151936, True, False),
-        (np.r_[np.full(223, 1000), 20], 151936, True, False),
-        (np.r_[np.full(223, 1000), 128 * 1024], 151936, True, False),
-        (np.full(224, 1000), 32000, True, False),
-        (np.full(224, 1000), 151936, False, False),
-        (np.full(64, 1000), 129280, True, True),
-        (np.full(192, 1000), 129280, True, True),
-        (np.full(300, 1000), 129280, True, True),
-        (np.full(150, 1000), 129280, True, False),
-        (np.full(224, 5000), 129280, True, True),
-        (np.full(300, 5000), 129280, True, False),
-        (np.full(224, 5001), 129280, True, False),
+        # A row with a top-k above 256, below the vocab size, and a temperature
+        # between 0 and 0.5, in a batch with no top-p.
+        (np.full(224, 1000), np.ones(224), np.full(224, 0.1), True, True),
+        (np.full(224, 257), np.ones(224), np.full(224, 0.49), True, True),
+        (
+            np.r_[np.full(223, 20), 1000],
+            np.ones(224),
+            np.r_[np.full(223, 0.7), 0.1],
+            True,
+            True,
+        ),
+        # A top-p on any row.
+        (np.full(224, 1000), np.r_[np.ones(223), 0.95], np.full(224, 0.1), True, False),
+        # A top-k of at most 256, or none (the vocab size).
+        (np.full(224, 256), np.ones(224), np.full(224, 0.1), True, False),
+        (np.full(224, 151936), np.ones(224), np.full(224, 0.1), True, False),
+        # A temperature of 0.5 or more, or 0 (greedy: the logits are not scaled).
+        (np.full(224, 1000), np.ones(224), np.full(224, 0.5), True, False),
+        (np.full(224, 1000), np.ones(224), np.full(224, 1.0), True, False),
+        (np.full(224, 1000), np.ones(224), np.zeros(224), True, False),
+        # The top-k and the temperature have to be on the same row.
+        (np.r_[1000, 20], np.ones(2), np.r_[0.7, 0.1], True, False),
+        # A GPU the two kernels were not compared on.
+        (np.full(224, 1000), np.ones(224), np.full(224, 0.1), False, False),
     ],
 )
 def test_qrita_is_faster(
     top_k: np.ndarray,
-    vocab_size: int,
+    top_p: np.ndarray,
+    temperature: np.ndarray,
     measured: bool,
     expected: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """The Qrita kernel is chosen on a GPU where it was measured, for a top-k-only
-    batch whose every top-k is at least 257 and at most the vocab size's limit, with
-    a number of rows in the measured ranges of that vocab size and top-k."""
+    """The Qrita kernel is chosen on a GPU where it was measured, for a batch with
+    no top-p where a row has a top-k of at least 257, below the vocab size, and a
+    temperature above 0 and below 0.5."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: measured)
-    assert topk_topp_sampler.qrita_is_faster(top_k, vocab_size) is expected
+    vocab_size = 151936
+    assert (
+        topk_topp_sampler.qrita_is_faster(top_k, top_p, temperature, vocab_size)
+        is expected
+    )
 
 
 def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:
