@@ -157,7 +157,6 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:kv_block_reuse_gap_seconds": "kv_cache_residency",
 }
 
-TEST_MODEL = "distilbert/distilgpt2"
 TEST_MODEL_MAX_LEN = 1024
 REQUEST_TOKENS_SNAPSHOT_FOR_TEST_MODEL: list[float] = [
     1,
@@ -244,23 +243,40 @@ def collect_histogram_buckets() -> dict[str, list[float]]:
     return found
 
 
+@pytest.fixture(scope="module")
+def test_model_path(tmp_path_factory):
+    """Nabla serves only its own architectures, so stand in for the upstream test model
+    with a tiny Qwen4Exp config of the same context length."""
+    from transformers import Qwen4ExpTextConfig
+
+    path = tmp_path_factory.mktemp("histogram-buckets-model")
+    Qwen4ExpTextConfig(
+        architectures=["Qwen4ExpForCausalLM"],
+        ple_layer_ids=[],
+        max_position_embeddings=TEST_MODEL_MAX_LEN,
+    ).save_pretrained(path)
+    return str(path)
+
+
 def build_logger_config(
-    observability_config: ObservabilityConfig,
+    observability_config: ObservabilityConfig, model_path: str
 ) -> VllmConfig:
     return VllmConfig(
-        model_config=ModelConfig(model=TEST_MODEL),
+        model_config=ModelConfig(model=model_path),
         observability_config=observability_config,
     )
 
 
-def test_prometheus_logger_default_buckets():
+def test_prometheus_logger_default_buckets(test_model_path):
     """Every core engine histogram must use its family's defaults.
 
     The config deliberately sets no kv_transfer_config: a KV connector would
     register its own histograms, which own their boundaries and are not
     covered by METRIC_FAMILIES.
     """
-    config = build_logger_config(ObservabilityConfig(kv_cache_metrics=True))
+    config = build_logger_config(
+        ObservabilityConfig(kv_cache_metrics=True), test_model_path
+    )
     assert config.model_config.max_model_len == TEST_MODEL_MAX_LEN
     try:
         PrometheusStatLogger(config)
@@ -296,7 +312,7 @@ def test_histogram_buckets_override_precedence():
     )
 
 
-def test_prometheus_logger_applies_overrides():
+def test_prometheus_logger_applies_overrides(test_model_path):
     """Every family must honour an override, with a distinct list each.
 
     Overriding all of them at once is what catches a histogram wired to the
@@ -310,7 +326,8 @@ def test_prometheus_logger_applies_overrides():
         ObservabilityConfig(
             kv_cache_metrics=True,
             custom_histogram_buckets=overridden,
-        )
+        ),
+        test_model_path,
     )
     try:
         PrometheusStatLogger(config)
@@ -323,9 +340,9 @@ def test_prometheus_logger_applies_overrides():
 
 
 @pytest.mark.parametrize("with_config", [True, False])
-def test_watermark_requests_counter_registration(with_config: bool):
+def test_watermark_requests_counter_registration(test_model_path, with_config: bool):
     """The watermark counter must exist only with watermark_config."""
-    config = build_logger_config(ObservabilityConfig())
+    config = build_logger_config(ObservabilityConfig(), test_model_path)
     config.watermark_config = WatermarkConfig(key=42) if with_config else None
     try:
         PrometheusStatLogger(config)
@@ -335,7 +352,7 @@ def test_watermark_requests_counter_registration(with_config: bool):
         unregister_vllm_metrics()
 
 
-def test_request_tpot_only_observes_requests_with_a_decode_interval():
+def test_request_tpot_only_observes_requests_with_a_decode_interval(test_model_path):
     """TPOT is undefined for requests that generate fewer than two tokens
     (e.g. P/D prefill workers with max_tokens=1), so they must not add
     zero samples to the histogram.
@@ -351,9 +368,9 @@ def test_request_tpot_only_observes_requests_with_a_decode_interval():
         for n, tpot in [(0, 0.0), (1, 0.0), (2, 0.04), (3, 0.0), (5, 0.06)]
     ]
     try:
-        PrometheusStatLogger(build_logger_config(ObservabilityConfig())).record(
-            scheduler_stats=None, iteration_stats=stats
-        )
+        PrometheusStatLogger(
+            build_logger_config(ObservabilityConfig(), test_model_path)
+        ).record(scheduler_stats=None, iteration_stats=stats)
         samples = {
             sample.name: sample.value
             for metric in prometheus_client.REGISTRY.collect()
