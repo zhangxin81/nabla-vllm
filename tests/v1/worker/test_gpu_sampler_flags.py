@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Sequence
 from types import SimpleNamespace
 
@@ -88,11 +89,13 @@ def test_logits_processing_cache_matches_request_features(
 
 
 def test_uniform_mid_top_k_uses_qrita(monkeypatch):
-    """The Qrita kernel is chosen only when the batch is large enough and every
-    row asks for a top-k of 257 to 1500 without a top-p."""
+    """The Qrita kernel is chosen only when the batch has a number of rows in the
+    measured ranges and every row asks for a top-k of 257 to 1500 without a top-p."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    monkeypatch.setattr(topk_topp_sampler, "QRITA_MIN_ROWS", 4)
+    monkeypatch.setattr(
+        topk_topp_sampler, "_QRITA_ROWS", {(32000, 1500): ((4, math.inf),)}
+    )
     monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: True)
     sampler = _make_sampler(vocab_size=32000)
     sampler.add_request(0, SamplingParams(top_k=1000))

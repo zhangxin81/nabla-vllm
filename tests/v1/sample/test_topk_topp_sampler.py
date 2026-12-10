@@ -1185,28 +1185,47 @@ class TestTritonTopkTopp:
 
 
 @pytest.mark.parametrize(
-    ("top_k", "measured", "expected"),
+    ("top_k", "vocab_size", "measured", "expected"),
     [
-        (np.full(256, 1000), True, True),
-        (np.full(256, 257), True, True),
-        (np.full(256, 1500), True, True),
-        (np.full(255, 1000), True, False),
-        (np.full(256, 256), True, False),
-        (np.full(256, 1501), True, False),
-        (np.r_[np.full(255, 1000), 20], True, False),
-        (np.r_[np.full(255, 1000), 128 * 1024], True, False),
-        (np.full(256, 1000), False, False),
+        (np.full(224, 1000), 151936, True, True),
+        (np.full(224, 257), 151936, True, True),
+        (np.full(224, 1500), 151936, True, True),
+        (np.full(96, 1000), 151936, True, True),
+        (np.full(336, 1000), 151936, True, True),
+        (np.full(2048, 1000), 151936, True, True),
+        (np.full(95, 1000), 151936, True, False),
+        (np.full(223, 1000), 151936, True, False),
+        (np.full(265, 1000), 151936, True, False),
+        (np.full(400, 1000), 151936, True, False),
+        (np.full(224, 256), 151936, True, False),
+        (np.full(224, 1501), 151936, True, False),
+        (np.r_[np.full(223, 1000), 20], 151936, True, False),
+        (np.r_[np.full(223, 1000), 128 * 1024], 151936, True, False),
+        (np.full(224, 1000), 32000, True, False),
+        (np.full(224, 1000), 151936, False, False),
+        (np.full(64, 1000), 129280, True, True),
+        (np.full(192, 1000), 129280, True, True),
+        (np.full(300, 1000), 129280, True, True),
+        (np.full(150, 1000), 129280, True, False),
+        (np.full(224, 5000), 129280, True, True),
+        (np.full(300, 5000), 129280, True, False),
+        (np.full(224, 5001), 129280, True, False),
     ],
 )
 def test_qrita_is_faster(
-    top_k: np.ndarray, measured: bool, expected: bool, monkeypatch: pytest.MonkeyPatch
+    top_k: np.ndarray,
+    vocab_size: int,
+    measured: bool,
+    expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """The Qrita kernel is chosen on a GPU where it was measured, for a batch of
-    at least 256 rows whose top-k is 257 to 1500 on every row."""
+    """The Qrita kernel is chosen on a GPU where it was measured, for a top-k-only
+    batch whose every top-k is at least 257 and at most the vocab size's limit, with
+    a number of rows in the measured ranges of that vocab size and top-k."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: measured)
-    assert topk_topp_sampler.qrita_is_faster(top_k) is expected
+    assert topk_topp_sampler.qrita_is_faster(top_k, vocab_size) is expected
 
 
 def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:

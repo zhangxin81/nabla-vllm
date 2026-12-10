@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -23,32 +24,43 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# The exact kernel keeps up to 256 logits per row through its levels; a larger
-# top-k takes its histogram rounds, which cost more with more rows. On SM90
-# (measured on H100) the Qrita kernel that main used is faster for a batch of
-# at least this many rows where every row asks for a top-k in this range and
-# no row asks for a top-p. With a top-p the two are within 4% of each other up
-# to k=512, and beyond that the Qrita kernel is slower and off the reference
-# cut, so every other batch goes to the exact kernel.
-QRITA_TOP_K = (256, 1500)
-QRITA_MIN_ROWS = 256
+# The Qrita kernel is the faster top-k/top-p kernel only for a batch with no top-p, a
+# top-k of at least 257 on every row, and certain numbers of rows. On H100 the time of
+# both kernels steps at every 132 rows; the Qrita kernel starts each step behind and
+# draws ahead as rows are added. The ranges below are the numbers of rows, measured on
+# H100 with Zipf-distributed logits, at which it took at most 0.95x the exact kernel's
+# time for every top-k from 257 up to the entry's limit. Below 257 the exact kernel is
+# 1.3x to 4x faster. With a top-p on any row the Qrita kernel is at times off the
+# reference cut and takes 0.97x to 5.5x the exact kernel's time, so it is never used.
+QRITA_MIN_TOP_K = 257
+_QRITA_ROWS = {
+    # (vocab_size, max top-k): inclusive ranges of rows, in rising top-k limit
+    (129280, 1500): ((64, 132), (192, math.inf)),
+    (129280, 5000): ((96, 132), (224, 264), (336, 396), (464, math.inf)),
+    (151936, 1500): ((96, 132), (224, 264), (336, 396), (464, math.inf)),
+}
 
 
 @functools.lru_cache(maxsize=1)
 def _qrita_route_measured() -> bool:
-    return current_platform.is_device_capability(90)
+    """Whether this is a GPU the row ranges were measured on: an SM90 GPU with
+    132 SMs (H100)."""
+    return (
+        current_platform.is_device_capability(90)
+        and current_platform.num_compute_units() == 132
+    )
 
 
-def qrita_is_faster(top_k: np.ndarray) -> bool:
+def qrita_is_faster(top_k: np.ndarray, vocab_size: int) -> bool:
     """Whether the Qrita kernel is the faster top-k/top-p kernel for a batch
     with no top-p whose per-row top-k is `top_k` (one entry per row)."""
-    low, high = QRITA_TOP_K
-    return bool(
-        _qrita_route_measured()
-        and len(top_k) >= QRITA_MIN_ROWS
-        and low < top_k.min()
-        and top_k.max() <= high
-    )
+    if not _qrita_route_measured() or top_k.min() < QRITA_MIN_TOP_K:
+        return False
+    rows = len(top_k)
+    for (vocab, max_top_k), row_ranges in _QRITA_ROWS.items():
+        if vocab == vocab_size and top_k.max() <= max_top_k:
+            return any(low <= rows <= high for low, high in row_ranges)
+    return False
 
 
 def register_top_k_top_p_warmups() -> None:
