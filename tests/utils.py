@@ -167,6 +167,46 @@ def _temporarily_sanitized_pythonpath_env():
             os.environ["PYTHONPATH"] = original
 
 
+def write_tiny_qwen4exp_model(path: str) -> str:
+    """Write a tiny Qwen4Exp text model to `path` and return `path`.
+
+    The directory holds a config and a word-level tokenizer but no weights, so
+    load the model with `load_format="dummy"`. Nabla serves only its own
+    architectures: a test that upstream runs on a tiny Llama uses this model.
+    """
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import Qwen4ExpTextConfig, TokenizersBackend
+
+    config = Qwen4ExpTextConfig(
+        vocab_size=65536,
+        hidden_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        layer_types=["full_attention", "full_attention"],
+        num_experts=4,
+        num_experts_per_tok=2,
+        eos_token_id=50256,
+        hc_count=2,
+        hc_lowrank=4,
+        ple_layer_ids=[],
+        max_position_embeddings=131072,
+    )
+    config.architectures = ["Qwen4ExpForCausalLM"]
+    config.save_pretrained(path)
+    tokenizer = Tokenizer(
+        WordLevel({f"t{i}": i for i in range(config.vocab_size)}, unk_token="t0")
+    )
+    tokenizer.pre_tokenizer = Whitespace()
+    TokenizersBackend(
+        tokenizer_object=tokenizer, eos_token="t50256", pad_token="t0"
+    ).save_pretrained(path)
+    return path
+
+
 def requires_spawn_multiprocessing() -> bool:
     """Whether this platform requires spawn instead of fork for test processes."""
     return current_platform.is_rocm() or current_platform.is_xpu()

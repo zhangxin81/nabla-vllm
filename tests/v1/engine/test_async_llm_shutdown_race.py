@@ -24,46 +24,19 @@ STOP_LOG = "Engine core gone during shutdown; output handler exiting"
 @pytest.fixture(scope="module")
 def model_path(tmp_path_factory) -> str:
     """Nabla serves only its own architectures, so stand in for the upstream test
-    model with a tiny Qwen4Exp config and a word-level tokenizer."""
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
-    from transformers import Qwen4ExpTextConfig, TokenizersBackend
+    model with a tiny Qwen4Exp model and dummy weights."""
+    from tests.utils import write_tiny_qwen4exp_model
 
-    path = tmp_path_factory.mktemp("shutdown-race-model")
-    config = Qwen4ExpTextConfig(
-        vocab_size=65536,
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=8,
-        layer_types=["full_attention", "full_attention"],
-        num_experts=4,
-        num_experts_per_tok=2,
-        eos_token_id=50256,
-        hc_count=2,
-        hc_lowrank=4,
-        ple_layer_ids=[],
-        max_position_embeddings=131072,
+    return write_tiny_qwen4exp_model(
+        str(tmp_path_factory.mktemp("shutdown-race-model"))
     )
-    config.architectures = ["Qwen4ExpForCausalLM"]
-    config.save_pretrained(path)
-    tokenizer = Tokenizer(
-        WordLevel({f"t{i}": i for i in range(config.vocab_size)}, unk_token="t0")
-    )
-    tokenizer.pre_tokenizer = Whitespace()
-    TokenizersBackend(
-        tokenizer_object=tokenizer, eos_token="t50256", pad_token="t0"
-    ).save_pretrained(path)
-    return str(path)
 
 
 def _make_engine(model_path: str) -> AsyncLLM:
     return AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             model=model_path,
+            load_format="dummy",
             enforce_eager=True,
             kernel_config=KernelConfig(enable_jit_warmup=False),
         )
