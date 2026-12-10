@@ -16,16 +16,54 @@ from vllm.v1.engine import async_llm as async_llm_module
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineDeadError
 
-MODEL = "hmellor/tiny-random-LlamaForCausalLM"
 TIMEOUT_SEC = 30
 FAILURE_LOG = "AsyncLLM output_handler failed."
 STOP_LOG = "Engine core gone during shutdown; output handler exiting"
 
 
-def _make_engine() -> AsyncLLM:
+@pytest.fixture(scope="module")
+def model_path(tmp_path_factory) -> str:
+    """Nabla serves only its own architectures, so stand in for the upstream test
+    model with a tiny Qwen4Exp config and a word-level tokenizer."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import Qwen4ExpTextConfig, TokenizersBackend
+
+    path = tmp_path_factory.mktemp("shutdown-race-model")
+    config = Qwen4ExpTextConfig(
+        vocab_size=65536,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        layer_types=["full_attention", "full_attention"],
+        num_experts=4,
+        num_experts_per_tok=2,
+        eos_token_id=50256,
+        hc_count=2,
+        hc_lowrank=4,
+        ple_layer_ids=[],
+        max_position_embeddings=131072,
+    )
+    config.architectures = ["Qwen4ExpForCausalLM"]
+    config.save_pretrained(path)
+    tokenizer = Tokenizer(
+        WordLevel({f"t{i}": i for i in range(config.vocab_size)}, unk_token="t0")
+    )
+    tokenizer.pre_tokenizer = Whitespace()
+    TokenizersBackend(
+        tokenizer_object=tokenizer, eos_token="t50256", pad_token="t0"
+    ).save_pretrained(path)
+    return str(path)
+
+
+def _make_engine(model_path: str) -> AsyncLLM:
     return AsyncLLM.from_engine_args(
         AsyncEngineArgs(
-            model=MODEL,
+            model=model_path,
             enforce_eager=True,
             kernel_config=KernelConfig(enable_jit_warmup=False),
         )
@@ -55,7 +93,9 @@ async def _start_long_request(engine: AsyncLLM) -> asyncio.Task:
 
 
 @pytest.mark.asyncio
-async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypatch):
+async def test_requested_stop_is_not_reported_as_a_failure(
+    caplog_vllm, monkeypatch, model_path
+):
     real_cancel = async_llm_module.cancel_task_threadsafe
 
     def cancel_after_handler_exits(task: asyncio.Task) -> None:
@@ -70,7 +110,7 @@ async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypa
         async_llm_module, "cancel_task_threadsafe", cancel_after_handler_exits
     )
 
-    engine = _make_engine()
+    engine = _make_engine(model_path)
     try:
         request = await _start_long_request(engine)
         await asyncio.get_running_loop().run_in_executor(None, engine.shutdown)
@@ -90,8 +130,8 @@ async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_death_outside_shutdown_is_still_reported(caplog_vllm):
-    engine = _make_engine()
+async def test_death_outside_shutdown_is_still_reported(caplog_vllm, model_path):
+    engine = _make_engine(model_path)
     try:
         request = await _start_long_request(engine)
         engine.engine_core.resources.engine_manager.processes[0].kill()
@@ -104,3 +144,29 @@ async def test_death_outside_shutdown_is_still_reported(caplog_vllm):
 
     assert FAILURE_LOG in caplog_vllm.text
     assert STOP_LOG not in caplog_vllm.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_handler_still_fails_in_flight_requests(
+    monkeypatch, model_path
+):
+    engine = _make_engine(model_path)
+    try:
+        request = await _start_long_request(engine)
+        handler_blocked = asyncio.Event()
+
+        async def stop_reading_outputs():
+            handler_blocked.set()
+            await asyncio.Event().wait()
+
+        # Force the race: shutdown cancels the handler before it reads the
+        # client's EngineDeadError.
+        monkeypatch.setattr(
+            engine.engine_core, "get_output_async", stop_reading_outputs
+        )
+        await asyncio.wait_for(handler_blocked.wait(), TIMEOUT_SEC)
+        await asyncio.get_running_loop().run_in_executor(None, engine.shutdown)
+        with pytest.raises(EngineDeadError):
+            await asyncio.wait_for(request, TIMEOUT_SEC)
+    finally:
+        engine.shutdown()

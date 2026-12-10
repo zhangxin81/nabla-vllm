@@ -1050,8 +1050,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
-        if any(tool["function"]["name"] == function_name for tool in tools):
-            return data
+        for tool in tools:
+            # Not every tool entry carries a top-level `function` key (an
+            # MCP-style flat tool or an empty object); such an entry simply
+            # does not match the requested name.
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(fn, dict) and fn.get("name") == function_name:
+                return data
         raise VLLMValidationError(
             f"The tool `{function_name}` specified in `tool_choice` does not"
             " match any of the specified `tools`",
