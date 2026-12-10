@@ -295,7 +295,7 @@ class Sampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p = self.sampling_states.get_top_k_top_p(
+        top_k, top_p, use_qrita = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
@@ -318,6 +318,7 @@ class Sampler:
             pos,
             top_k,
             top_p,
+            use_qrita,
             use_fused_sampler,
         )
 
@@ -329,6 +330,7 @@ class Sampler:
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
+        use_qrita: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
@@ -339,7 +341,9 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+            processed_logits = apply_top_k_top_p(
+                processed_logits, top_k, top_p, use_qrita=use_qrita
+            )
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,

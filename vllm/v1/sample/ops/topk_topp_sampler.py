@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm import envs
@@ -14,18 +16,46 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.sample.ops import topk_topp_qrita, topk_topp_triton
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
+# The exact kernel keeps up to 256 logits per row through its levels; a larger
+# top-k takes its histogram rounds, which cost more with more rows. On SM90
+# (measured on H100) the Qrita kernel that main used is faster for a batch of
+# at least this many rows where every row asks for a top-k in this range and
+# no row asks for a top-p. With a top-p the two are within 4% of each other up
+# to k=512, and beyond that the Qrita kernel is slower and off the reference
+# cut, so every other batch goes to the exact kernel.
+QRITA_TOP_K = (256, 1500)
+QRITA_MIN_ROWS = 256
+
+
+@functools.lru_cache(maxsize=1)
+def _qrita_route_measured() -> bool:
+    return current_platform.is_device_capability(90)
+
+
+def qrita_is_faster(top_k: np.ndarray) -> bool:
+    """Whether the Qrita kernel is the faster top-k/top-p kernel for a batch
+    with no top-p whose per-row top-k is `top_k` (one entry per row)."""
+    low, high = QRITA_TOP_K
+    return bool(
+        _qrita_route_measured()
+        and len(top_k) >= QRITA_MIN_ROWS
+        and low < top_k.min()
+        and top_k.max() <= high
+    )
+
 
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON:
         topk_topp_triton.register_warmups()
+        topk_topp_qrita._topk_topp.register_warmup()
 
 
 def maybe_reserve_topk_topp_workspace(
@@ -38,6 +68,7 @@ def maybe_reserve_topk_topp_workspace(
         return
     if not topk_topp_triton.is_supported(vocab_size):
         return
+    topk_topp_qrita.reserve_buffer(device, vocab_size)
     spec = vllm_config.speculative_config
     if spec is None:
         return
@@ -212,12 +243,22 @@ def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
+    use_qrita: bool = False,
 ) -> torch.Tensor:
-    """Apply top-k and/or top-p masking to logits."""
+    """Apply top-k and/or top-p masking to logits.
+
+    `use_qrita` must be True only if no row has a top-p and every row has an
+    active top-k, as the Qrita kernel is then run without its split top-p
+    pipeline.
+    """
     if p is None and k is None:
         return logits
 
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
+        if use_qrita:
+            return topk_topp_qrita.apply_top_k_top_p_triton(
+                logits, k, p, has_topp_only_rows=False
+            )
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (

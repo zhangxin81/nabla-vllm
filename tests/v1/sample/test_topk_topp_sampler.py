@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from torch import Generator
@@ -1125,6 +1126,40 @@ class TestTritonTopkTopp:
         actual = apply_top_k_top_p(source.clone(), k, torch.full((4,), 0.9))
         assert torch.equal(actual, source)
 
+    def test_qrita_route(self, monkeypatch: pytest.MonkeyPatch):
+        """`use_qrita` sends a top-k-only batch to the Qrita kernel without its
+        split top-p pipeline; the mask matches the PyTorch reference and
+        replays in a graph."""
+        import vllm.v1.sample.ops.topk_topp_sampler as ts
+
+        calls = []
+        real = ts.topk_topp_qrita.apply_top_k_top_p_triton
+
+        def spy(logits, k, p, **kwargs):
+            calls.append(kwargs)
+            return real(logits, k, p, **kwargs)
+
+        monkeypatch.setattr(ts.topk_topp_qrita, "apply_top_k_top_p_triton", spy)
+        batch, vocab = 256, 32000
+        source = torch.randn(batch, vocab, generator=self.generator)
+        k = torch.full((batch,), 1000, dtype=torch.int32)
+        actual = apply_top_k_top_p(source.clone(), k, None, use_qrita=True)
+        assert calls == [{"has_topp_only_rows": False}]
+        reference = apply_top_k_top_p_pytorch(source.clone(), k, None)
+        assert torch.equal(actual == float("-inf"), reference == float("-inf"))
+
+        logits = source.clone()
+        apply_top_k_top_p(logits, k, None, use_qrita=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            apply_top_k_top_p(logits, k, None, use_qrita=True)
+        for _ in range(3):
+            fresh = torch.randn(batch, vocab, generator=self.generator)
+            expected = apply_top_k_top_p(fresh.clone(), k, None, use_qrita=True)
+            logits.copy_(fresh)
+            graph.replay()
+            assert torch.equal(logits, expected)
+
     @pytest.mark.parametrize("max_vocab,kernel_calls", [(1 << 20, 1), (1000, 0)])
     def test_sampler_dispatch(
         self, max_vocab: int, kernel_calls: int, monkeypatch: pytest.MonkeyPatch
@@ -1147,6 +1182,31 @@ class TestTritonTopkTopp:
         actual = apply_top_k_top_p(source.clone(), k, None)
         assert len(calls) == kernel_calls
         _assert_exact_filter(source, actual, k, None)
+
+
+@pytest.mark.parametrize(
+    ("top_k", "measured", "expected"),
+    [
+        (np.full(256, 1000), True, True),
+        (np.full(256, 257), True, True),
+        (np.full(256, 1500), True, True),
+        (np.full(255, 1000), True, False),
+        (np.full(256, 256), True, False),
+        (np.full(256, 1501), True, False),
+        (np.r_[np.full(255, 1000), 20], True, False),
+        (np.r_[np.full(255, 1000), 128 * 1024], True, False),
+        (np.full(256, 1000), False, False),
+    ],
+)
+def test_qrita_is_faster(
+    top_k: np.ndarray, measured: bool, expected: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """The Qrita kernel is chosen on a GPU where it was measured, for a batch of
+    at least 256 rows whose top-k is 257 to 1500 on every row."""
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: measured)
+    assert topk_topp_sampler.qrita_is_faster(top_k) is expected
 
 
 def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:

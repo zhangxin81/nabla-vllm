@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p, qrita_is_faster
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
@@ -106,14 +106,15 @@ class SamplingStates:
         self,
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, bool]:
+        """Returns (top_k, top_p, use_qrita)."""
         top_k_np = self.top_k.np[idx_mapping_np]
         top_p_np = self.top_p.np[idx_mapping_np]
         do_top_k = np.any(top_k_np != self.vocab_size)
         do_top_p = np.any(top_p_np != 1.0)
         top_k = self.top_k.gpu[expanded_idx_mapping] if do_top_k else None
         top_p = self.top_p.gpu[expanded_idx_mapping] if do_top_p else None
-        return top_k, top_p
+        return top_k, top_p, do_top_k and not do_top_p and qrita_is_faster(top_k_np)
 
     def apply_top_k_top_p(
         self,
@@ -121,10 +122,12 @@ class SamplingStates:
         expanded_idx_mapping: torch.Tensor,
         idx_mapping_np: np.ndarray,
     ) -> torch.Tensor:
-        top_k, top_p = self.get_top_k_top_p(expanded_idx_mapping, idx_mapping_np)
+        top_k, top_p, use_qrita = self.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
+        )
         if top_k is None and top_p is None:
             return logits
-        return apply_top_k_top_p(logits, top_k, top_p)
+        return apply_top_k_top_p(logits, top_k, top_p, use_qrita=use_qrita)
 
     def masks_logits(self, req_idx: int) -> bool:
         """Whether min-p, top-k or top-p can set some of this request's logits

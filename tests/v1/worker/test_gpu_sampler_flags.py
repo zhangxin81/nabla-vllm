@@ -32,19 +32,22 @@ class MockReasoningConfig:
     natural_reasoning_end_token_ids = [91]
 
 
-def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> Sampler:
+def _make_sampler(
+    custom_logits_processors: Sequence[LogitsProcessor] = (),
+    vocab_size: int = VOCAB_SIZE,
+) -> Sampler:
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
         max_num_batched_tokens=16,
         num_speculative_steps=1,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
     )
     return Sampler(
         vllm_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
         max_num_reqs=4,
-        vocab_size=VOCAB_SIZE,
+        vocab_size=vocab_size,
         device=DEVICE,
         req_states=req_states,
         custom_logits_processors=custom_logits_processors,
@@ -82,6 +85,36 @@ def test_logits_processing_cache_matches_request_features(
     assert sampler.needs_logits_processing[3] == expected
     # Temperature alone only scales the logits, so it never leaves -inf behind.
     assert sampler.may_mask_logits[3] == may_mask
+
+
+def test_uniform_mid_top_k_uses_qrita(monkeypatch):
+    """The Qrita kernel is chosen only when the batch is large enough and every
+    row asks for a top-k of 257 to 1500 without a top-p."""
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    monkeypatch.setattr(topk_topp_sampler, "QRITA_MIN_ROWS", 4)
+    monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: True)
+    sampler = _make_sampler(vocab_size=32000)
+    sampler.add_request(0, SamplingParams(top_k=1000))
+    sampler.add_request(1, SamplingParams(top_k=500))
+    sampler.add_request(2, SamplingParams(top_k=1000))
+    sampler.add_request(3, SamplingParams(top_k=1000))
+    states = sampler.sampling_states
+    states.apply_staged_writes()
+
+    def use_qrita(idx: list[int]) -> bool:
+        idx_np = np.array(idx, dtype=np.int32)
+        idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
+        return states.get_top_k_top_p(idx_gpu, idx_np)[2]
+
+    assert use_qrita([0, 1, 2, 3])
+    assert not use_qrita([0, 1, 2])
+    sampler.add_request(3, SamplingParams(top_k=1000, top_p=0.9))
+    states.apply_staged_writes()
+    assert not use_qrita([0, 1, 2, 3])
+    sampler.add_request(3, SamplingParams(top_k=20))
+    states.apply_staged_writes()
+    assert not use_qrita([0, 1, 2, 3])
 
 
 def test_logits_processing_cache_is_overwritten_when_slot_is_reused():

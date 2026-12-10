@@ -58,6 +58,7 @@ class GPUWatermarkSampler(Sampler):
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
+        use_qrita: bool,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         enabled = self.watermarking.np[idx_mapping_np] & (
@@ -71,10 +72,13 @@ class GPUWatermarkSampler(Sampler):
                 pos,
                 top_k,
                 top_p,
+                use_qrita,
                 use_fused_sampler,
             )
 
-        processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p)
+        processed_logits = apply_top_k_top_p(
+            processed_logits, top_k, top_p, use_qrita=use_qrita
+        )
         contexts = self._get_contexts(expanded_idx_mapping)
         repeated_contexts = None
         if self.deduplicate_contexts != "none":
