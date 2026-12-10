@@ -15,6 +15,7 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
 
 from vllm.sampling_params import SamplingParams
+from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPRoute
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -91,47 +92,63 @@ def test_logits_processing_cache_matches_request_features(
     ("params", "expected"),
     [
         pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.1)] * 3, True, id="large-k-cold"
+            [SamplingParams(top_k=1000, temperature=0.1)] * 3,
+            TopKTopPRoute.QRITA,
+            id="large-k-cold",
         ),
         pytest.param(
             [SamplingParams(top_k=1000, temperature=0.1), SamplingParams(top_k=20)],
-            True,
+            TopKTopPRoute.QRITA,
             id="one-such-row",
         ),
         pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.5)], False, id="temperature-0.5"
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.7)], False, id="temperature-0.7"
-        ),
-        pytest.param([SamplingParams(top_k=1000)], False, id="temperature-1"),
-        pytest.param([SamplingParams(top_k=1000, temperature=0.0)], False, id="greedy"),
-        pytest.param(
-            [SamplingParams(top_k=256, temperature=0.1)], False, id="top-k-256"
-        ),
-        pytest.param(
             [SamplingParams(top_k=1000, temperature=0.1, top_p=0.9)],
-            False,
+            TopKTopPRoute.QRITA,
             id="top-p",
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.25)],
+            TopKTopPRoute.EXACT,
+            id="temperature-0.25",
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.7)],
+            TopKTopPRoute.EXACT,
+            id="temperature-0.7",
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000)], TopKTopPRoute.EXACT, id="temperature-1"
+        ),
+        pytest.param(
+            [SamplingParams(top_k=1000, temperature=0.0)],
+            TopKTopPRoute.EXACT,
+            id="greedy",
+        ),
+        pytest.param(
+            [SamplingParams(top_k=256, temperature=0.1)],
+            TopKTopPRoute.EXACT,
+            id="top-k-256",
         ),
         pytest.param(
             [
                 SamplingParams(top_k=1000, temperature=0.7),
                 SamplingParams(top_k=20, temperature=0.1),
             ],
-            False,
+            TopKTopPRoute.EXACT,
             id="top-k-and-temperature-on-different-rows",
         ),
     ],
 )
 def test_qrita_route_from_sampling_params(
-    params: list[SamplingParams], expected: bool, monkeypatch: pytest.MonkeyPatch
+    params: list[SamplingParams],
+    expected: TopKTopPRoute,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """The Qrita kernel is chosen for a batch with no top-p where a request has a
-    top-k above 256 and a temperature above 0 and below 0.5."""
+    """The Qrita kernel is chosen for a batch where a request has a top-k above
+    256 and a temperature above 0 and below 0.25."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: True)
+    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: True)
     sampler = _make_sampler(vocab_size=32000)
     for req_idx, sampling_params in enumerate(params):
         sampler.add_request(req_idx, sampling_params)

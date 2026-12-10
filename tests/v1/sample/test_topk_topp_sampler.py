@@ -11,6 +11,7 @@ from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.sample.ops.topk_topp_sampler import (
+    TopKTopPRoute,
     apply_top_k_top_p,
     apply_top_k_top_p_cpu,
     apply_top_k_top_p_pytorch,
@@ -1127,39 +1128,60 @@ class TestTritonTopkTopp:
         assert torch.equal(actual, source)
 
     def test_qrita_route(self, monkeypatch: pytest.MonkeyPatch):
-        """`use_qrita` sends a top-k-only batch to the Qrita kernel without its
-        split top-p pipeline; the mask matches the PyTorch reference and
-        replays in a graph."""
+        """The QRITA route sends the top-k to the Qrita kernel, without its split
+        top-p pipeline, and the top-p to the exact kernel; the mask matches the
+        PyTorch reference and replays in a graph."""
         import vllm.v1.sample.ops.topk_topp_sampler as ts
 
         calls = []
-        real = ts.topk_topp_qrita.apply_top_k_top_p_triton
+        real_qrita = ts.topk_topp_qrita.apply_top_k_top_p_triton
+        real_exact = ts.topk_topp_triton.apply_top_k_top_p_triton
 
-        def spy(logits, k, p, **kwargs):
-            calls.append(kwargs)
-            return real(logits, k, p, **kwargs)
+        def spy_qrita(logits, k, p, **kwargs):
+            calls.append(("qrita", k is not None, p is not None, kwargs))
+            return real_qrita(logits, k, p, **kwargs)
 
-        monkeypatch.setattr(ts.topk_topp_qrita, "apply_top_k_top_p_triton", spy)
+        def spy_exact(logits, k, p):
+            calls.append(("exact", k is not None, p is not None))
+            return real_exact(logits, k, p)
+
+        monkeypatch.setattr(ts.topk_topp_qrita, "apply_top_k_top_p_triton", spy_qrita)
+        monkeypatch.setattr(ts.topk_topp_triton, "apply_top_k_top_p_triton", spy_exact)
         batch, vocab = 256, 32000
         source = torch.randn(batch, vocab, generator=self.generator)
         k = torch.full((batch,), 1000, dtype=torch.int32)
         k[0] = vocab  # a row without a top-k
-        actual = apply_top_k_top_p(source.clone(), k, None, use_qrita=True)
-        assert calls == [{"has_topp_only_rows": False}]
-        reference = apply_top_k_top_p_pytorch(source.clone(), k, None)
-        assert torch.equal(actual == float("-inf"), reference == float("-inf"))
+        p = torch.ones(batch)
+        p[1::2] = 0.9  # the rows with a top-p
+        for top_p, expected in (
+            (None, [("qrita", True, False, {"has_topp_only_rows": False})]),
+            (
+                p,
+                [
+                    ("qrita", True, False, {"has_topp_only_rows": False}),
+                    ("exact", False, True),
+                ],
+            ),
+        ):
+            calls.clear()
+            actual = apply_top_k_top_p(source.clone(), k, top_p, TopKTopPRoute.QRITA)
+            assert calls == expected
+            reference = apply_top_k_top_p_pytorch(source.clone(), k, top_p)
+            assert torch.equal(actual == float("-inf"), reference == float("-inf"))
 
-        logits = source.clone()
-        apply_top_k_top_p(logits, k, None, use_qrita=True)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            apply_top_k_top_p(logits, k, None, use_qrita=True)
-        for _ in range(3):
-            fresh = torch.randn(batch, vocab, generator=self.generator)
-            expected = apply_top_k_top_p(fresh.clone(), k, None, use_qrita=True)
-            logits.copy_(fresh)
-            graph.replay()
-            assert torch.equal(logits, expected)
+            logits = source.clone()
+            apply_top_k_top_p(logits, k, top_p, TopKTopPRoute.QRITA)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                apply_top_k_top_p(logits, k, top_p, TopKTopPRoute.QRITA)
+            for _ in range(3):
+                fresh = torch.randn(batch, vocab, generator=self.generator)
+                expected = apply_top_k_top_p(
+                    fresh.clone(), k, top_p, TopKTopPRoute.QRITA
+                )
+                logits.copy_(fresh)
+                graph.replay()
+                assert torch.equal(logits, expected)
 
     @pytest.mark.parametrize("max_vocab,kernel_calls", [(1 << 20, 1), (1000, 0)])
     def test_sampler_dispatch(
@@ -1189,48 +1211,102 @@ class TestTritonTopkTopp:
     ("top_k", "top_p", "temperature", "measured", "expected"),
     [
         # A row with a top-k above 256, below the vocab size, and a temperature
-        # between 0 and 0.5, in a batch with no top-p.
-        (np.full(224, 1000), np.ones(224), np.full(224, 0.1), True, True),
-        (np.full(224, 257), np.ones(224), np.full(224, 0.49), True, True),
+        # above 0 and below 0.25.
+        (
+            np.full(224, 1000),
+            np.ones(224),
+            np.full(224, 0.1),
+            True,
+            TopKTopPRoute.QRITA,
+        ),
+        (
+            np.full(224, 257),
+            np.ones(224),
+            np.full(224, 0.24),
+            True,
+            TopKTopPRoute.QRITA,
+        ),
+        # With or without a top-p on any row.
+        (
+            np.full(224, 1000),
+            np.full(224, 0.95),
+            np.full(224, 0.1),
+            True,
+            TopKTopPRoute.QRITA,
+        ),
         (
             np.r_[np.full(223, 20), 1000],
-            np.ones(224),
+            np.r_[np.full(223, 0.95), 1.0],
             np.r_[np.full(223, 0.7), 0.1],
             True,
-            True,
+            TopKTopPRoute.QRITA,
         ),
-        # A top-p on any row.
-        (np.full(224, 1000), np.r_[np.ones(223), 0.95], np.full(224, 0.1), True, False),
         # A top-k of at most 256, or none (the vocab size).
-        (np.full(224, 256), np.ones(224), np.full(224, 0.1), True, False),
-        (np.full(224, 151936), np.ones(224), np.full(224, 0.1), True, False),
-        # A temperature of 0.5 or more, or 0 (greedy: the logits are not scaled).
-        (np.full(224, 1000), np.ones(224), np.full(224, 0.5), True, False),
-        (np.full(224, 1000), np.ones(224), np.full(224, 1.0), True, False),
-        (np.full(224, 1000), np.ones(224), np.zeros(224), True, False),
+        (
+            np.full(224, 256),
+            np.ones(224),
+            np.full(224, 0.1),
+            True,
+            TopKTopPRoute.EXACT,
+        ),
+        (
+            np.full(224, 151936),
+            np.ones(224),
+            np.full(224, 0.1),
+            True,
+            TopKTopPRoute.EXACT,
+        ),
+        # A temperature of 0.25 or more, or 0 (greedy: the logits are not scaled).
+        (
+            np.full(224, 1000),
+            np.ones(224),
+            np.full(224, 0.25),
+            True,
+            TopKTopPRoute.EXACT,
+        ),
+        (
+            np.full(224, 1000),
+            np.ones(224),
+            np.full(224, 1.0),
+            True,
+            TopKTopPRoute.EXACT,
+        ),
+        (
+            np.full(224, 1000),
+            np.ones(224),
+            np.zeros(224),
+            True,
+            TopKTopPRoute.EXACT,
+        ),
         # The top-k and the temperature have to be on the same row.
-        (np.r_[1000, 20], np.ones(2), np.r_[0.7, 0.1], True, False),
+        (np.r_[1000, 20], np.ones(2), np.r_[0.7, 0.1], True, TopKTopPRoute.EXACT),
         # A GPU the two kernels were not compared on.
-        (np.full(224, 1000), np.ones(224), np.full(224, 0.1), False, False),
+        (
+            np.full(224, 1000),
+            np.ones(224),
+            np.full(224, 0.1),
+            False,
+            TopKTopPRoute.EXACT,
+        ),
     ],
 )
-def test_qrita_is_faster(
+def test_route_top_k_top_p(
     top_k: np.ndarray,
     top_p: np.ndarray,
     temperature: np.ndarray,
     measured: bool,
-    expected: bool,
+    expected: TopKTopPRoute,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """The Qrita kernel is chosen on a GPU where it was measured, for a batch with
-    no top-p where a row has a top-k of at least 257, below the vocab size, and a
-    temperature above 0 and below 0.5."""
+    """The Qrita kernel is chosen on a GPU where it was measured, for a batch
+    where a row has a top-k of at least 257, below the vocab size, and a
+    temperature above 0 and below 0.25."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
-    monkeypatch.setattr(topk_topp_sampler, "_qrita_route_measured", lambda: measured)
+    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: measured)
     vocab_size = 151936
     assert (
-        topk_topp_sampler.qrita_is_faster(top_k, top_p, temperature, vocab_size)
+        topk_topp_sampler.route_top_k_top_p(top_k, top_p, temperature, vocab_size)
         is expected
     )
 

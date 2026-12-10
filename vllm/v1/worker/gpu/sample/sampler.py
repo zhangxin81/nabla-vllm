@@ -11,6 +11,7 @@ from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.ops.topk_topp_sampler import (
+    TopKTopPRoute,
     apply_top_k_top_p,
     flashinfer_sample,
     flashinfer_sampler_supported,
@@ -295,7 +296,7 @@ class Sampler:
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, use_qrita = self.sampling_states.get_top_k_top_p(
+        top_k, top_p, route = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np
         )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
@@ -318,7 +319,7 @@ class Sampler:
             pos,
             top_k,
             top_p,
-            use_qrita,
+            route,
             use_fused_sampler,
         )
 
@@ -330,7 +331,7 @@ class Sampler:
         pos: torch.Tensor,
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
-        use_qrita: bool,
+        route: TopKTopPRoute,
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
@@ -341,9 +342,7 @@ class Sampler:
             else:  # Use XPU sampler
                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
         else:
-            processed_logits = apply_top_k_top_p(
-                processed_logits, top_k, top_p, use_qrita=use_qrita
-            )
+            processed_logits = apply_top_k_top_p(processed_logits, top_k, top_p, route)
             sampled = gumbel_sample(
                 processed_logits,
                 expanded_idx_mapping,
