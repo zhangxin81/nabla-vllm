@@ -1791,6 +1791,18 @@ def test_streaming_input_dropped_chunk_is_not_merged_into_the_prompt():
     processor = OutputProcessor(None, log_stats=False)
     queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
 
+    # Turn 1 ends normally, so the queued chunk [7, 8] is the update in flight.
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="stream-req",
+                new_token_ids=[4],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+    queue.get_nowait()
+
     processed = processor.process_outputs(
         [
             EngineCoreOutput(
