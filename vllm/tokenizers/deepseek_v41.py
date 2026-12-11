@@ -2,33 +2,40 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from transformers import TokenizersBackend
 
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
+from .deepseek_v4 import (
+    _ASSISTANT_SPECIAL_TOKENS,
+    _compile_added_tokens_pattern,
+    _encode_prompt,
+    _escape_deep,
+    _make_escape,
+    _make_plain_tokenizer_state,
+)
 from .deepseek_v41_encoding import (
     IMAGE_PLACEHOLDER,
     REASONING_EFFORT_MAPPINGS,
     encode_messages,
     find_last_user_index,
+    parse_tool_call_arguments,
 )
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
 
-
-def _reject_image_placeholder(text: Any) -> None:
-    if isinstance(text, str) and IMAGE_PLACEHOLDER in text:
-        raise ValueError(
-            f"Message text contains image special token {IMAGE_PLACEHOLDER!r}; "
-            "provide images as image content parts."
-        )
+# Message keys the encoder reads that no client may set.
+_ENCODER_KEYS = ("content_blocks", "updated_tools", "wo_eos", "_tool_references")
 
 
 def _normalize_messages(
     messages: list[ChatCompletionMessageParam],
+    escape: Callable[[Any], Any],
+    escape_assistant: Callable[[Any], Any],
 ) -> list[dict[str, Any]]:
     # vLLM additions to the reference: Responses API part types, image_pil,
     # tool_reference, and ValueError (400) instead of the reference's asserts.
@@ -42,24 +49,27 @@ def _normalize_messages(
         result.append(dict(copy.deepcopy(original_message)))
     image_idx = 0
     for message in result:
+        for key in _ENCODER_KEYS:
+            message.pop(key, None)
         image_indices = message["_image_indices"] = []
         role = message.get("role")
         if role not in ("system", "developer", "user", "assistant", "tool"):
             raise ValueError(f"Invalid role: {role}")
         if "reasoning" in message:
             message["reasoning_content"] = message["reasoning"]
-        _reject_image_placeholder(message.get("reasoning_content"))
+
+        # Assistant text keeps the grounding tokens, as in deepseek-recipe.
+        text_escape = escape_assistant if role == "assistant" else escape
+        if "reasoning_content" in message:
+            message["reasoning_content"] = text_escape(message["reasoning_content"])
         content = message.get("content")
-        if isinstance(content, str):
-            _reject_image_placeholder(content)
-        elif isinstance(content, list):
+        if isinstance(content, list):
             parts = []
             tool_references = []
             for block in content:
                 part_type = block.get("type")
                 if part_type in ("text", "input_text", "output_text"):
-                    _reject_image_placeholder(block.get("text"))
-                    parts.append(block.get("text", ""))
+                    parts.append(text_escape(block.get("text", "")))
                 elif part_type in (
                     "image_url",
                     "input_image",
@@ -70,8 +80,7 @@ def _normalize_messages(
                     image_indices.append(image_idx)
                     image_idx += 1
                 elif part_type == "tool_reference":
-                    _reject_image_placeholder(block.get("name"))
-                    parts.append(block.get("name", ""))
+                    parts.append(escape(block.get("name", "")))
                     tool_references.append(block.get("name", ""))
                 else:
                     raise ValueError(
@@ -81,6 +90,16 @@ def _normalize_messages(
             message["content"] = "\n\n".join(parts)
             if tool_references:
                 message["_tool_references"] = tool_references
+        elif content is not None:
+            message["content"] = text_escape(content)
+        # Tool call names and arguments are plain text for every token.
+        for tool_call in message.get("tool_calls") or []:
+            function = tool_call["function"]
+            function["name"] = escape(function.get("name"))
+            # The same parsing as the encoder, so what it renders is escaped.
+            function["arguments"] = _escape_deep(
+                parse_tool_call_arguments(function.get("arguments")), escape
+            )
 
     return result
 
@@ -129,6 +148,13 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     wrapped = copy.copy(tokenizer)
     added_vocab = tokenizer.get_added_vocab()
 
+    added_tokens_re = _compile_added_tokens_pattern(list(added_vocab))
+    assistant_tokens_re = _compile_added_tokens_pattern(
+        [t for t in added_vocab if t not in _ASSISTANT_SPECIAL_TOKENS]
+    )
+    has_rust_backend = getattr(tokenizer, "_tokenizer", None) is not None
+    plain_tokenizer_state = _make_plain_tokenizer_state(tokenizer, "DeepSeek V4.1")
+
     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
         def apply_chat_template(
             self,
@@ -139,7 +165,13 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         ) -> str | list[int]:
             # The generic renderer's conversation has already flattened text
             # parts with '\n'. V4.1 encodes the original messages with '\n\n'.
-            conversation = _normalize_messages(messages)
+            nonce = uuid.uuid4().hex
+            escape = _make_escape(added_tokens_re, nonce, "DeepSeek V4.1")
+            conversation = _normalize_messages(
+                messages,
+                escape,
+                _make_escape(assistant_tokens_re, nonce, "DeepSeek V4.1"),
+            )
             conversation = _add_updated_tool_schemas(conversation, tools)
             # As in deepseek-recipe, deferred tools load through tool search.
             listed = [_tool_schema(t) for t in tools or [] if not _is_deferred(t)]
@@ -161,6 +193,11 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                     system = {"role": "system", "content": ""}
                     conversation.insert(0, system)
                 system["tools"] = listed
+            # Tool definitions and the response format schema are plain text.
+            for message in conversation:
+                for key in ("tools", "updated_tools", "response_format"):
+                    if key in message:
+                        message[key] = _escape_deep(message[key], escape)
 
             thinking = bool(kwargs.get("thinking") or kwargs.get("enable_thinking"))
             if "thinking" not in kwargs and "enable_thinking" not in kwargs:
@@ -202,14 +239,22 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 add_generation_prompt=kwargs.get("add_generation_prompt", True),
                 continue_final_message=kwargs.get("continue_final_message", False),
             )
-            if kwargs.get("tokenize", True):
-                tokenizer_kwargs = {
-                    key: kwargs[key]
-                    for key in ("truncation", "max_length")
-                    if key in kwargs
-                }
-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
-            return prompt
+            tokenizer_kwargs = {
+                key: kwargs[key]
+                for key in ("truncation", "max_length")
+                if key in kwargs
+            }
+            return _encode_prompt(
+                self,
+                prompt,
+                nonce=nonce,
+                tokenize=kwargs.get("tokenize", True),
+                tokenizer_kwargs=tokenizer_kwargs,
+                added_vocab=added_vocab,
+                added_tokens_re=added_tokens_re,
+                plain_tokenizer_state=plain_tokenizer_state,
+                has_rust_backend=has_rust_backend,
+            )
 
         def num_special_tokens_to_add(self) -> int:
             return len(self.encode(""))
