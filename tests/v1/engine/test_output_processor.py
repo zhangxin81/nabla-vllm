@@ -1754,9 +1754,9 @@ def _add_streaming_request_with_queued_chunk(
     return queue
 
 
-def test_streaming_input_stop_is_chunk_boundary():
-    """STOP is a per-chunk boundary: finished is forced False, the queued
-    chunk is applied, and the request state stays alive."""
+@pytest.mark.parametrize("abort_next_chunk", [False, True])
+def test_streaming_input_stop_is_chunk_boundary(abort_next_chunk: bool):
+    """STOP keeps the session alive for the next input chunk."""
     processor = OutputProcessor(None, log_stats=False)
     queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
 
@@ -1776,9 +1776,53 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert output is not None
     assert output.finished is False
     assert output.outputs[0].finish_reason == "stop"
-    req_state = processor.request_states["stream-req"]
-    assert req_state.prompt_token_ids is not None
-    assert req_state.prompt_token_ids[-2:] == [7, 8]
+    if abort_next_chunk:
+        processor.abort_requests(["stream-req"], internal=True)
+    else:
+        processor.process_outputs([EngineCoreOutput("stream-req", [9])])
+    next_output = queue.get_nowait()
+    assert isinstance(next_output, RequestOutput)
+    assert next_output.prompt_token_ids == [1, 2, 3, 7, 8]
+
+
+def test_streaming_input_dropped_chunk_is_not_merged_into_the_prompt():
+    """A chunk the scheduler drops (the session would exceed max_model_len) ends
+    with an empty LENGTH turn and must not extend the prompt of later turns."""
+    processor = OutputProcessor(None, log_stats=False)
+    queue = _add_streaming_request_with_queued_chunk(processor, "stream-req")
+
+    # Turn 1 ends normally, so the queued chunk [7, 8] is the update in flight.
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="stream-req",
+                new_token_ids=[4],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+    queue.get_nowait()
+
+    processed = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="stream-req",
+                new_token_ids=[],
+                finish_reason=FinishReason.LENGTH,
+                streaming_update_dropped=True,
+            )
+        ]
+    )
+
+    assert processed.reqs_to_abort == []
+    output = queue.get_nowait()
+    assert output is not None
+    assert output.finished is False
+    assert output.prompt_token_ids == [1, 2, 3]
+    processor.add_request(_make_streaming_input_request("stream-req", [5, 6]), None)
+    processor.process_outputs([EngineCoreOutput("stream-req", [9])])
+    next_output = queue.get_nowait()
+    assert next_output.prompt_token_ids == [1, 2, 3, 5, 6]
 
 
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
