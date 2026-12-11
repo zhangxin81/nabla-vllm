@@ -1532,6 +1532,54 @@ def test_flashmla_dcp_decode_metadata_uses_gathered_query_heads(
         assert fp8_call is None
 
 
+@pytest.mark.parametrize(
+    ("global_cache_dtype", "group_cache_dtype", "expected"),
+    [
+        pytest.param("fp8", None, True, id="global-fp8"),
+        pytest.param("fp8", "auto", False, id="bf16-group-under-fp8"),
+        pytest.param("auto", "fp8_e4m3", True, id="fp8-group-under-auto"),
+    ],
+)
+def test_flashmla_decode_metadata_uses_group_kv_cache_dtype(
+    monkeypatch, global_cache_dtype, group_cache_dtype, expected
+):
+    """`is_fp8_kvcache` follows the group's KV cache dtype when its spec carries
+    one (`--kv-cache-dtype-skip-layers` leaves the skipped layers in BF16 under a
+    global FP8 setting), and the global setting otherwise.
+    """
+
+    def store(self, kv_cache_spec, layer_names, vllm_config, device, metadata_cls):
+        self.kv_cache_spec = kv_cache_spec
+        self.vllm_config = vllm_config
+        self.device = device
+        self.compilation_config = vllm_config.compilation_config
+
+    monkeypatch.setattr(flashmla_module.MLACommonMetadataBuilder, "__init__", store)
+    monkeypatch.setattr(flashmla_module, "num_compute_units", lambda index: 132)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(get_num_attention_heads=lambda parallel_config: 4),
+        parallel_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(cache_dtype=global_cache_dtype),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+    )
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=80,
+        dtype=torch.uint8,
+        cache_dtype_str=group_cache_dtype,
+    )
+
+    builder = flashmla_module.FlashMLAMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["model.layers.0.self_attn.attn"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+    )
+
+    assert builder.is_fp8_kvcache is expected
+
+
 @pytest.mark.skipif(
     not flash_attn_supports_mla(), reason="FlashAttention MLA is not supported"
 )

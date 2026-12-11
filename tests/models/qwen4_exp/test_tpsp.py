@@ -424,6 +424,38 @@ def test_ple_cache_survives_token_layout_transitions(tmp_path) -> None:
     )
 
 
+def test_hc_sp_min_tokens_default_follows_layout_support() -> None:
+    """Unset, the threshold is the measured break-even point where the
+    replicated layout is supported and 0 (shard every forward) elsewhere; an
+    explicit value is validated instead of silently ignored."""
+    supported = dict(tensor_parallel_size=4, enable_hc_sp=True)
+
+    def config(**overrides: object) -> VllmConfig:
+        parallel = {k: v for k, v in overrides.items() if k != "additional_config"}
+        return VllmConfig(
+            parallel_config=ParallelConfig(**{**supported, **parallel}),
+            additional_config=overrides.get("additional_config", {}),
+        )
+
+    with patch.object(
+        current_platform, "is_device_capability_family", return_value=True
+    ):
+        get = qwen4_model.get_hc_sp_min_tokens
+        assert get(config()) == qwen4_model.HC_SP_MIN_TOKENS
+        # Data parallelism has no replicated layout; MoE sequence parallelism
+        # needs DP and is covered by the same check.
+        assert get(config(data_parallel_size=2)) == 0
+        with pytest.raises(ValueError, match="hc_sp_min_tokens requires"):
+            get(
+                config(data_parallel_size=2, additional_config={"hc_sp_min_tokens": 16})
+            )
+        assert get(config(additional_config={"hc_sp_min_tokens": 0})) == 0
+    with patch.object(
+        current_platform, "is_device_capability_family", return_value=False
+    ):
+        assert get(config()) == 0
+
+
 _hc_layout_rows: list[tuple[int, int]] = []
 
 
@@ -445,6 +477,11 @@ def _observed_hc_layout(model) -> list[tuple[int, int]]:
     return _hc_layout_rows
 
 
+def _shard_small_eager_forwards(model) -> None:
+    """Let the eager prefill of the test reach the eager row count."""
+    qwen4_model.HC_SP_EAGER_MIN_TOKENS = 16
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda()
     or not current_platform.is_device_capability_family(90),
@@ -452,7 +489,7 @@ def _observed_hc_layout(model) -> list[tuple[int, int]]:
 )
 @pytest.mark.usefixtures("enable_pickle")
 @multi_gpu_test(num_gpus=4)
-def test_hc_sp_small_batch_serving(vllm_runner) -> None:
+def test_hc_sp_min_tokens_serving(vllm_runner) -> None:
     """Real weights preserve generation and prefix reuse across HC layouts."""
     model = maybe_model_redirect("Qwen/Qwen3.8-Flash-Next-FP8")
     prompt = (
@@ -463,23 +500,33 @@ def test_hc_sp_small_batch_serving(vllm_runner) -> None:
         temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
     )
     outputs: list[list[TokensTextLogprobs]] = []
-    for fallback in (True, False):
+    # (threshold, or None for the default; the eager row count, or None for
+    # the default)
+    for min_tokens, eager_min in (
+        (4, 16),
+        (0, None),
+        (None, None),
+    ):
         with vllm_runner(
             model,
             tensor_parallel_size=4,
             enable_expert_parallel=True,
             distributed_executor_backend="mp",
             max_model_len=4096,
-            max_num_seqs=4,
             max_num_batched_tokens=8192,
             block_size=None,
             kv_cache_memory_bytes=2 << 30,
             enable_chunked_prefill=True,
             enable_prefix_caching=True,
             enable_hc_sp=True,
-            additional_config={"hc_sp_small_batch_fallback": fallback},
+            additional_config=(
+                {} if min_tokens is None else {"hc_sp_min_tokens": min_tokens}
+            ),
+            language_model_only=True,
             enforce_eager=True,
         ) as runner:
+            if eager_min is not None:
+                runner.apply_model(_shard_small_eager_forwards)
             runner.apply_model(_observe_hc_layout)
             runs: list[TokensTextLogprobs] = []
             for step, count in enumerate((1, 2, 4, 1)):
@@ -496,10 +543,91 @@ def test_hc_sp_small_batch_serving(vllm_runner) -> None:
                 )
             layouts = runner.apply_model(_observed_hc_layout)
             assert len(layouts) == 4
+            eager_rows = eager_min or qwen4_model.HC_SP_EAGER_MIN_TOKENS
             for rows in layouts:
-                assert (2, 2 if fallback else 1) in rows
-                assert (4, 1) in rows
-                assert any(tokens > 4 for tokens, _ in rows)
+                for tokens in (2, 4):
+                    # A decode step of this test is eager and below the eager
+                    # row count: it shards only when every forward does.
+                    assert (tokens, 1 if min_tokens == 0 else tokens) in rows
+                # Every forward runs eagerly here: a prefill shards only from
+                # the eager row count.
+                sharded_prefill = []
+                for tokens, hidden in rows:
+                    if tokens <= 4:
+                        continue
+                    if min_tokens == 0 or tokens >= eager_rows:
+                        assert hidden < tokens, rows
+                        sharded_prefill.append(tokens)
+                    else:
+                        assert hidden == tokens, rows
+                assert bool(sharded_prefill) == (
+                    min_tokens == 0 or eager_min is not None
+                ), rows
+            outputs.append(runs)
+    for other in outputs[1:]:
+        check_logprobs_close(
+            outputs_0_lst=outputs[0],
+            outputs_1_lst=other,
+            name_0="adaptive_hc_sp",
+            name_1="hc_sp_other_threshold",
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(90),
+    reason="HC-SP small-batch fallback requires SM90",
+)
+@pytest.mark.usefixtures("enable_pickle")
+@multi_gpu_test(num_gpus=4)
+def test_hc_sp_min_tokens_mtp_serving(vllm_runner) -> None:
+    """Draft steps stay replicated while verify steps shard, under torch.compile."""
+    model = maybe_model_redirect("Qwen/Qwen3.8-Flash-Next-FP8")
+    prompt = (
+        "The following sentence is context. " * 256
+        + "Question: What is 17 plus 23? Answer:"
+    )
+    params = SamplingParams(
+        temperature=0, max_tokens=16, ignore_eos=True, logprobs=5, seed=42
+    )
+    outputs: list[list[TokensTextLogprobs]] = []
+    # The default threshold, then static HC-SP.
+    for min_tokens in (None, 0):
+        with vllm_runner(
+            model,
+            tensor_parallel_size=4,
+            enable_expert_parallel=True,
+            distributed_executor_backend="mp",
+            max_model_len=4096,
+            max_num_seqs=32,
+            max_num_batched_tokens=8192,
+            block_size=None,
+            kv_cache_memory_bytes=8 << 30,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            enable_hc_sp=True,
+            additional_config=(
+                {} if min_tokens is None else {"hc_sp_min_tokens": min_tokens}
+            ),
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 4,
+            },
+            language_model_only=True,
+        ) as runner:
+            # 32 requests put 160 tokens in a verify step and 32 in each draft
+            # step, both sharded by the default; 4 requests keep the 4-token
+            # draft steps replicated and shard the 20-token verify steps.
+            runs: list[TokensTextLogprobs] = []
+            for count in (32, 4):
+                responses = runner.llm.generate(
+                    [prompt] * count, params, use_tqdm=False
+                )
+                runs.extend(
+                    (list(out.token_ids), out.text, out.logprobs)
+                    for response in responses
+                    for out in response.outputs
+                )
             outputs.append(runs)
     check_logprobs_close(
         outputs_0_lst=outputs[0],

@@ -5,7 +5,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+    SamplingParams,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.buffer_utils import StagedWriteTensor, UvaBackedTensor
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
@@ -16,10 +21,6 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-MAX_NUM_ALLOWED_TOKEN_IDS = 1024
-MAX_NUM_LOGIT_BIAS_TOKENS = 1024
-MAX_NUM_STOP_TOKEN_IDS = 128
 
 
 class LogitBiasState(LogitsProcessor):
@@ -224,6 +225,8 @@ def _bias_kernel(
             logits,
             mask=mask,
         )
+        # A different warp may read the same token in the bias step below.
+        tl.debug_barrier()
 
     # Logit bias.
     num_logit_bias = tl.load(num_logit_bias_ptr + req_state_idx)

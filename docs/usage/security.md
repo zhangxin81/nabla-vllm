@@ -298,6 +298,11 @@ On the Python frontend, `/v1/responses` and `/v1/responses/render` stop validati
 the `input` list at the first invalid item and return HTTP 400. The error may
 include several details for that item.
 
+The sampler holds at most 1024 `logit_bias` entries, 1024 `allowed_token_ids`
+and, when `min_tokens` is set, 128 stop token IDs including the model's EOS
+token IDs. Larger requests are rejected with HTTP 400 and the engine keeps
+serving.
+
 ### Recommendations
 
 - **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.

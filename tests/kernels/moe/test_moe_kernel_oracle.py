@@ -20,6 +20,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -47,6 +48,7 @@ from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
     Fp8MoEKernelOracle,
+    _get_priority_backends,
     make_fp8_moe_kernel,
     map_fp8_backend,
     select_fp8_moe_backend,
@@ -485,6 +487,71 @@ def test_fp8_aiter_env_selection(
             select()
         return
     assert select()[0] is expected
+
+
+@pytest.mark.parametrize(
+    ("shape", "tp_size", "ep_size", "expected"),
+    [
+        pytest.param(
+            (512, 640, 2560, 10), 4, 4, Fp8MoeBackend.TRITON, id="qwen4exp-ep4"
+        ),
+        pytest.param(
+            (512, 640, 2560, 10), 4, 1, Fp8MoeBackend.TRITON, id="qwen4exp-tp4"
+        ),
+        pytest.param(
+            (512, 1280, 2560, 10),
+            2,
+            2,
+            Fp8MoeBackend.FLASHINFER_CUTLASS,
+            id="qwen4exp-ep2-unmeasured",
+        ),
+        pytest.param(
+            (256, 2048, 7168, 8),
+            1,
+            8,
+            Fp8MoeBackend.FLASHINFER_CUTLASS,
+            id="deepseek-ep8",
+        ),
+    ],
+)
+def test_hopper_block_fp8_prefers_triton_for_measured_ep_shapes(
+    shape, tp_size, ep_size, expected, monkeypatch
+):
+    """On Hopper, block-FP8 MoE prefers FI CUTLASS under EP except for the
+    shapes measured faster with Triton; TP keeps preferring Triton."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap == 90,
+    )
+    num_experts, intermediate, hidden, top_k = shape
+    config = make_dummy_moe_config(
+        num_experts=num_experts,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=intermediate * tp_size,
+    )
+    config.moe_parallel_config = FusedMoEParallelConfig(
+        tp_size=tp_size,
+        tp_rank=0,
+        pcp_size=1,
+        pcp_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        ep_size=ep_size,
+        ep_rank=0,
+        sp_size=1,
+        use_ep=ep_size > 1,
+        all2all_backend="allgather_reducescatter",
+        enable_eplb=False,
+    )
+    # `__post_init__` derived this from the no-parallel config.
+    config.intermediate_size_per_partition = intermediate
+
+    backends = _get_priority_backends(config, kFp8Static128BlockSym, kFp8Dynamic128Sym)
+
+    assert backends[0] is expected
 
 
 _FORMAT = mk.FusedMoEActivationFormat

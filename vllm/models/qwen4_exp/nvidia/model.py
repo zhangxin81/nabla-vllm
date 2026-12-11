@@ -11,7 +11,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.compilation import CompilationMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -85,6 +85,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.qsa import packed_qsa_block_size
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
 from .mega_moe import Qwen4ExpMegaMoeBlock
@@ -444,6 +445,87 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+# Below this many tokens per forward, sharding the HC rows saves less than
+# the all-gather / reduce-scatter pair costs (H100, TP4: +7.7% on a 5-token
+# and +8.0% on a 10-token verify step, -1.7% on 20 tokens; +1.6% on a
+# 16-token decode step, -3.0% on 20 tokens).
+HC_SP_MIN_TOKENS = 20
+# An eager forward is bound by its host launches below about this many rows
+# (about 147 ms per target forward on H100 at TP4), so the saving of the
+# sharded kernels does not reach the wall time while their extra launches do
+# (+6% on a 1K prefill batched with decode steps). Forwards replayed from a
+# CUDA graph and larger eager forwards are bound by the GPU.
+HC_SP_EAGER_MIN_TOKENS = 6144
+
+
+def hc_sp_min_tokens_supported(vllm_config: VllmConfig) -> bool:
+    """Whether HC-SP may keep the token rows replicated in small forwards."""
+    parallel = vllm_config.parallel_config
+    return (
+        is_hc_sequence_parallel_enabled(vllm_config)
+        and not parallel.use_sequence_parallel_moe
+        and parallel.data_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.nnodes == 1
+        and vllm_config.lora_config is None
+        and vllm_config.kernel_config.moe_backend not in NATIVE_MEGA_MOE_BACKENDS
+        and current_platform.is_device_capability_family(90)
+    )
+
+
+def get_hc_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    """Per-forward token count from which HC-SP shards the token rows.
+
+    Forwards with fewer tokens keep the rows replicated and all-reduce the
+    attention and MoE outputs instead. Unset, the threshold is
+    `HC_SP_MIN_TOKENS` where the replicated layout is supported and `0` (every
+    forward sharded) elsewhere.
+    """
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or "hc_sp_min_tokens" not in extra:
+        return HC_SP_MIN_TOKENS if hc_sp_min_tokens_supported(vllm_config) else 0
+    if not hc_sp_min_tokens_supported(vllm_config):
+        raise ValueError(
+            "hc_sp_min_tokens requires single-node SM90, HC-SP, DP1/PP1, "
+            "no CP/LoRA/native MegaMoE, and no MoE sequence parallelism"
+        )
+    min_tokens = extra["hc_sp_min_tokens"]
+    if (
+        not isinstance(min_tokens, int)
+        or isinstance(min_tokens, bool)
+        or min_tokens < 0
+    ):
+        raise ValueError("hc_sp_min_tokens must be a non-negative integer")
+    return min_tokens
+
+
+def get_hc_sp_graph_tokens(vllm_config: VllmConfig) -> int:
+    """Largest batch that a CUDA graph replays, or 0 without CUDA graphs."""
+    compilation = vllm_config.compilation_config
+    if compilation.cudagraph_mode == CUDAGraphMode.NONE:
+        return 0
+    return compilation.max_prefill_cudagraph_capture_tokens or 0
+
+
+def hc_sp_shards_rows(num_tokens: int, min_tokens: int, graph_tokens: int) -> bool:
+    """Whether a forward with `num_tokens` padded rows shards the HC rows.
+
+    `min_tokens` is `get_hc_sp_min_tokens`; `0` shards every forward.
+    `graph_tokens` is `get_hc_sp_graph_tokens`: batches up to it are replayed
+    from a CUDA graph and follow `min_tokens`. A smaller eager batch is bound
+    by its host launches and stays replicated.
+    """
+    if num_tokens < min_tokens:
+        return False
+    if min_tokens == 0:
+        return True
+    if 0 < num_tokens <= graph_tokens:
+        return True
+    return num_tokens >= HC_SP_EAGER_MIN_TOKENS
+
+
 class Qwen4ExpModel(nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
 
@@ -459,34 +541,8 @@ class Qwen4ExpModel(nn.Module):
         self.use_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
-        self.hc_sp_min_tokens = 0
-        extra = vllm_config.additional_config
-        small_batch_fallback = isinstance(extra, dict) and extra.get(
-            "hc_sp_small_batch_fallback", False
-        )
-        if small_batch_fallback:
-            parallel = vllm_config.parallel_config
-            if (
-                not self.use_hc_sequence_parallel
-                or self.use_sequence_parallel
-                or parallel.data_parallel_size != 1
-                or parallel.pipeline_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.nnodes != 1
-                or parallel.tensor_parallel_size > torch.accelerator.device_count()
-                or vllm_config.speculative_config is not None
-                or vllm_config.lora_config is not None
-                or vllm_config.compilation_config.mode != CompilationMode.NONE
-                or vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
-                or not current_platform.is_device_capability_family(90)
-            ):
-                raise ValueError(
-                    "Experimental HC-SP fallback requires single-node SM90, "
-                    "HC-SP, DP1/PP1, "
-                    "no CP/MTP/LoRA/native MegaMoE, and no torch.compile"
-                )
-            self.hc_sp_min_tokens = parallel.tensor_parallel_size
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
+        self.hc_sp_graph_tokens = get_hc_sp_graph_tokens(vllm_config)
         self.vocab_size = config.vocab_size
         self._qsa_layer_ids = frozenset(
             layer_idx
@@ -601,8 +657,8 @@ class Qwen4ExpModel(nn.Module):
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        use_hc_sp = self.use_hc_sequence_parallel and (
-            positions.shape[-1] >= self.hc_sp_min_tokens
+        use_hc_sp = self.use_hc_sequence_parallel and hc_sp_shards_rows(
+            positions.shape[-1], self.hc_sp_min_tokens, self.hc_sp_graph_tokens
         )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -991,6 +1047,27 @@ class Qwen4ExpForCausalLM(
             ),
         )
 
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        gdn_state_bytes = MambaSpec(
+            shapes=cls.get_gdn_mamba_state_shape_from_config(vllm_config),
+            dtypes=cls.get_gdn_mamba_state_dtype_from_config(vllm_config),
+            block_size=-1,
+        ).page_size_bytes
+        return packed_qsa_block_size(
+            vllm_config,
+            attn_page_size_1_token,
+            mamba_page_size,
+            alignment,
+            gdn_state_bytes=gdn_state_bytes,
+        )
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
@@ -1247,6 +1324,18 @@ class Qwen4ExpForConditionalGeneration(
         cls, vllm_config: VllmConfig
     ) -> tuple[MambaSpec, ...]:
         return Qwen4ExpForCausalLM.get_mamba_specs_from_config(vllm_config)
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        return Qwen4ExpForCausalLM.get_packed_hybrid_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
 
 __all__ = [

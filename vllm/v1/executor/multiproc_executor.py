@@ -520,18 +520,61 @@ class MultiprocExecutor(Executor):
         if output_rank is not None:
             response_mqs = (response_mqs[output_rank],)
 
+        # Replies already taken off a queue while polling the other ranks.
+        received: list[tuple[WorkerProc.ResponseStatus, Any] | None] = [None] * len(
+            response_mqs
+        )
+
+        def collect_ready_responses() -> None:
+            for i, mq in enumerate(response_mqs):
+                if received[i] is None and mq.readable():
+                    received[i] = mq.dequeue(timeout=0.0)
+
         def get_response():
+            if (
+                method == "compile_or_warm_up_model"
+                and not non_block
+                and output_rank is None
+            ):
+                # A failed rank can leave earlier ranks blocked in a collective.
+                while True:
+                    collect_ready_responses()
+                    for rank, reply in enumerate(received):
+                        if (
+                            reply is not None
+                            and reply[0] != WorkerProc.ResponseStatus.SUCCESS
+                        ):
+                            raise RuntimeError(
+                                f"Warmup failed on rank {rank}: {reply[1]}"
+                            )
+                    if all(reply is not None for reply in received):
+                        break
+                    delay = (
+                        0.01
+                        if deadline is None
+                        else min(0.01, deadline - time.monotonic())
+                    )
+                    if delay <= 0:
+                        raise TimeoutError(f"RPC call to {method} timed out.")
+                    time.sleep(delay)
+
             responses = []
             has_failure = False
 
-            for mq in response_mqs:
-                dequeue_timeout = (
-                    None if deadline is None else max(0.0, deadline - time.monotonic())
-                )
-                try:
-                    status, result = mq.dequeue(timeout=dequeue_timeout)
-                except TimeoutError as e:
-                    raise TimeoutError(f"RPC call to {method} timed out.") from e
+            for i, mq in enumerate(response_mqs):
+                if (cached := received[i]) is not None:
+                    status, result = cached
+                else:
+                    dequeue_timeout = (
+                        None
+                        if deadline is None
+                        else max(0.0, deadline - time.monotonic())
+                    )
+                    try:
+                        status, result = mq.dequeue(timeout=dequeue_timeout)
+                    except TimeoutError as e:
+                        raise TimeoutError(f"RPC call to {method} timed out.") from e
+                    received[i] = (status, result)
 
                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
                     if (
