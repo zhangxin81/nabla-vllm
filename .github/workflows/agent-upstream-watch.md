@@ -8,6 +8,7 @@ permissions:
   contents: read
   issues: read
 engine: copilot
+model-routing: false
 timeout-minutes: 10
 network:
   allowed:

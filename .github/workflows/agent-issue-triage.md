@@ -10,6 +10,7 @@ permissions:
   issues: read
   pull-requests: read
 engine: copilot
+model-routing: false
 timeout-minutes: 10
 tools:
   github:
