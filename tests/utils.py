@@ -173,6 +173,8 @@ def write_tiny_qwen4exp_model(path: str) -> str:
     The directory holds a config and a word-level tokenizer but no weights, so
     load the model with `load_format="dummy"`. Nabla serves only its own
     architectures: a test that upstream runs on a tiny Llama uses this model.
+    The head size of 32 is the smallest the Triton attention backend serves, so
+    the model also runs where FlashAttention is unavailable.
     """
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -181,11 +183,11 @@ def write_tiny_qwen4exp_model(path: str) -> str:
 
     config = Qwen4ExpTextConfig(
         vocab_size=65536,
-        hidden_size=16,
+        hidden_size=64,
         num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        head_dim=32,
         layer_types=["full_attention", "full_attention"],
         num_experts=4,
         num_experts_per_tok=2,
