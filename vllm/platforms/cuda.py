@@ -652,19 +652,27 @@ class CudaPlatformBase(Platform):
         if (
             self.is_device_capability_family(90)
             and vllm_config.model_config is not None
-            and vllm_config.model_config.hf_config.model_type
-            in (
+        ):
+            model_type = vllm_config.model_config.hf_config.model_type
+            if model_type in (
                 "qwen4_exp",
                 "qwen4_exp_text",
                 "deepseek_v41",
                 "deepseek_v41_text",
-            )
-        ):
-            return CUDAGraphCaptureDefaults(
-                max_prefill_tokens=1024,
-                max_decode_requests=min(vllm_config.scheduler_config.max_num_seqs, 512),
-                max_decode_tokens=512,
-            )
+            ):
+                # A new 1K prompt merged with running decodes makes a step just
+                # above 1024 tokens, which the 1024 limit runs eager (host-bound).
+                # The wider limit is measured on H100 only.
+                wide = model_type in ("qwen4_exp", "qwen4_exp_text") and "H100" in (
+                    self.get_device_name()
+                )
+                return CUDAGraphCaptureDefaults(
+                    max_prefill_tokens=4096 if wide else 1024,
+                    max_decode_requests=min(
+                        vllm_config.scheduler_config.max_num_seqs, 512
+                    ),
+                    max_decode_tokens=512,
+                )
         return super().get_cudagraph_capture_defaults(vllm_config)
 
     @classmethod

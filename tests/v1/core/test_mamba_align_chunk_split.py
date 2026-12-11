@@ -15,10 +15,14 @@ import pytest
 import torch
 
 from tests.v1.core.test_prefix_caching import make_request
+from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -27,9 +31,10 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
-from .utils import create_requests, new_kv_cache_group
+from .utils import create_requests, create_scheduler, new_kv_cache_group
 
 pytestmark = pytest.mark.cpu_test
 
@@ -427,3 +432,70 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_prefill_checkpoint_blocks=1,
     )
     assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+
+
+@pytest.mark.parametrize(
+    ("block_size", "budget", "long_len", "blocked_len", "short_len"),
+    [
+        # Scaled-down geometry from vLLM #72877.
+        (64, 120, 300, 200, 20),
+        # Deployment geometry: attention block 1664, 8192-token step budget.
+        (1664, 8192, 16384, 4000, 1024),
+    ],
+)
+def test_zero_aligned_split_does_not_block_shorter_waiting_requests(
+    block_size: int, budget: int, long_len: int, blocked_len: int, short_len: int
+) -> None:
+    """A waiting request whose aligned split is 0 must not stall the queue.
+
+    With prefix caching on, a non-final prefill chunk is floored to a block
+    boundary. Once the running requests leave less than one block of budget,
+    that floor is 0 for a waiting request that still needs a non-final chunk.
+    The request waits for a later step; a shorter request queued behind it
+    fits the leftover as a final chunk and must still be scheduled.
+    """
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        max_num_batched_tokens=budget,
+        max_model_len=long_len,
+        block_size=block_size,
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+        ),
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(block_size, sha256, 0)
+
+    def new_request(req_id: str, base: int, prompt_len: int) -> Request:
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=[base + j for j in range(prompt_len)],
+            sampling_params=SamplingParams(ignore_eos=True, max_tokens=1),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    # Step 1: the long prefill is admitted alone and takes whole blocks.
+    long_prefill = new_request("long_prefill", 100_000, long_len)
+    scheduler.add_request(long_prefill)
+    out = scheduler.schedule()
+    chunk = budget // block_size * block_size
+    assert out.num_scheduled_tokens == {"long_prefill": chunk}
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(req_ids=["long_prefill"], sampled_token_ids=[[]]),
+    )
+
+    # Step 2: the running prefill takes the same chunk again, leaving less
+    # than one block. `blocked` needs a non-final chunk, so its aligned split
+    # is 0. `short` fits the leftover as a final chunk.
+    blocked = new_request("blocked", 200_000, blocked_len)
+    short = new_request("short", 300_000, short_len)
+    scheduler.add_request(blocked)
+    scheduler.add_request(short)
+    out = scheduler.schedule()
+
+    assert out.num_scheduled_tokens.get("long_prefill") == chunk
+    assert "blocked" not in out.num_scheduled_tokens
+    assert out.num_scheduled_tokens.get("short", 0) == short_len
