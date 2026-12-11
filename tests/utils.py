@@ -174,7 +174,8 @@ def write_tiny_qwen4exp_model(path: str) -> str:
     load the model with `load_format="dummy"`. Nabla serves only its own
     architectures: a test that upstream runs on a tiny Llama uses this model.
     The head size of 32 is the smallest the Triton attention backend serves, so
-    the model also runs where FlashAttention is unavailable.
+    the model also runs where FlashAttention is unavailable. The first layer is
+    a GDN layer: the hybrid model state requires at least one Mamba layer.
     """
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -188,7 +189,12 @@ def write_tiny_qwen4exp_model(path: str) -> str:
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=32,
-        layer_types=["full_attention", "full_attention"],
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
         num_experts=4,
         num_experts_per_tok=2,
         eos_token_id=50256,
