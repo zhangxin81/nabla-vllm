@@ -149,6 +149,11 @@ class Qwen4ExpQSAMetadata(AttentionMetadata):
     max_query_len: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    # Request row offsets and lengths after this extend, for kernels that
+    # group the rows of a request (the SM90 tile-union prefill).
+    query_start_loc: torch.Tensor | None = None
+    seq_lens: torch.Tensor | None = None
+    max_seq_len: int = 0
 
 
 class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
@@ -177,6 +182,9 @@ class Qwen4ExpQSAMetadataBuilder(AttentionMetadataBuilder[Qwen4ExpQSAMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=common_attn_metadata.slot_mapping,
+            query_start_loc=common_attn_metadata.query_start_loc,
+            seq_lens=common_attn_metadata.seq_lens,
+            max_seq_len=common_attn_metadata.max_seq_len,
         )
 
     def update_block_table(

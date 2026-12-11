@@ -261,6 +261,38 @@ they do not measure TP8 or H20 4P4D serving. See the
 [complete Qwen validation](../benchmarks/nabla-vllm/qwen-qsa-20261124.md)
 for per-run data, negative results and excluded runs.
 
+### Tile-Union QSA Prefill Kernel on H100
+
+On H100, a large QSA prefill call can read the union of the 4-token blocks
+selected by the rows of a tile once, instead of reading each row's selection on
+its own. Adjacent rows of one request select mostly the same blocks, so the
+union is about 1.6 times the blocks of a single row at 8K tokens and 2.5 times
+at 16K.
+
+Selection is automatic and adds no CLI option. The kernel serves a call when
+all of these hold:
+
+- The GPU is SM90 and the call is a prefill call with logical indices.
+- Each rank has at most 8 query heads per KV head, which is the TP4 and TP8
+  split of Qwen3.8-Flash-Next. At 12 query heads per KV head (TP1 and TP2) the
+  kernel is slower and stays off.
+- The step has at least 6144 prefill rows with an FP8 KV cache, or 5120 rows
+  with a BF16 KV cache. Smaller steps are bound by CPU launch time and keep the
+  per-row kernel.
+- Within a call, a tile whose rows select more than 1200 blocks (FP8) or 1400
+  blocks (BF16) keeps the per-row kernel. This is the usual case for rows past
+  about 16K tokens.
+
+The kernel reserves about 108 MiB of scratch memory at
+`--max-num-batched-tokens 8192 --max-num-seqs 128 --max-model-len 32768`, before
+the KV cache size is computed.
+
+On 4xH100 with `Qwen/Qwen3.8-Flash-Next-FP8`, TP4, MTP with 4 speculative
+tokens and an FP8 KV cache, eager prefill steps of 6144 to 8192 rows were 2.9%
+to 3.7% faster. Serving 16K-token prompts at concurrency 64 improved output
+throughput by 1.73% and mean TTFT by 2.44%. Prompts of 32K tokens and
+decode-heavy traffic were unchanged.
+
 ## Parallelism Strategies
 
 vLLM supports multiple parallelism strategies that can be combined to optimize performance across different hardware configurations.
