@@ -106,7 +106,8 @@ def _radix_select_candidate_ids(
     rank = K
     for shift in tl.static_range(24, -1, -8):
         digit = ((ordered >> shift) & 255).to(tl.int32)
-        active = (ordered >> (shift + 8)) == (prefix >> (shift + 8))
+        # Two shifts: a 32-bit shift count is undefined; round one has no bits above.
+        active = ((ordered >> shift) >> 8) == ((prefix >> shift) >> 8)
         hist = tl.histogram(digit, 256, mask=active)
         above = tl.cumsum(hist, axis=0, reverse=True) - hist
         bucket = tl.max(tl.where(above + hist >= rank, bins, -1), axis=0)
