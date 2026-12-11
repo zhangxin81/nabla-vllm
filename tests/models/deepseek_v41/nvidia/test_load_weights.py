@@ -8,6 +8,9 @@ import torch
 from vllm.models.deepseek_v4.nvidia import model as dsv4_model
 
 PARAM_NAME = "layers.0.ffn.experts.w13_weight"
+# `make_deepseek_v4_expert_params_mapping` maps "experts.<id>.w1." to
+# "experts.w13_", so this checkpoint tensor loads `PARAM_NAME` of expert 0.
+EXPERT_W1 = "layers.0.ffn.experts.0.w1.weight"
 
 
 class _Loader:
@@ -40,7 +43,7 @@ class _Model:
         return iter(self._params.items())
 
     def get_expert_mapping(self):
-        return [(PARAM_NAME, "w1", 0, "w1")]
+        return [("experts.w13_", "experts.0.w1.", 0, "w1")]
 
 
 def _load(monkeypatch, success, weights):
@@ -62,7 +65,7 @@ def test_expert_tensor_no_mapping_binds_is_skipped(monkeypatch):
         success=True,
         weights=[
             ("layers.0.ffn.experts.tq_packed", torch.zeros(2, 2)),
-            ("layers.0.ffn.experts.w1", torch.ones(2, 2)),
+            (EXPERT_W1, torch.ones(2, 2)),
         ],
     )
     assert loaded == {PARAM_NAME}
@@ -75,7 +78,7 @@ def test_expert_tensor_no_rank_loads_is_not_reported(monkeypatch):
     loaded, calls = _load(
         monkeypatch,
         success=False,
-        weights=[("layers.0.ffn.experts.w1", torch.ones(2, 2))],
+        weights=[(EXPERT_W1, torch.ones(2, 2))],
     )
     assert loaded == set()
     assert calls == [(PARAM_NAME, "w1", 0)]
