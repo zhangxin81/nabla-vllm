@@ -122,7 +122,9 @@ def test_rejects_image_placeholder_in_reasoning():
     ("effort", "budget"),
     [
         (None, 75),
+        ("minimal", 50),
         ("low", 50),
+        ("medium", 75),
         ("high", 75),
         ("xhigh", 75),
         ("max", 100),
@@ -142,7 +144,7 @@ def test_numeric_reasoning_effort(effort, budget):
     )
 
 
-@pytest.mark.parametrize("effort", ["medium", "minimal", -1, 0, 101, True, 1.5, []])
+@pytest.mark.parametrize("effort", ["unsupported", -1, 0, 101, True, 1.5, []])
 def test_invalid_effort_is_a_request_error(effort):
     with pytest.raises(ValueError, match="reasoning_effort"):
         render([{"role": "user", "content": "question"}], reasoning_effort=effort)
@@ -462,11 +464,24 @@ def test_tool_images_follow_rendered_order(render_with_media):
     ]
 
 
-def test_dropped_developer_only_image_leaves_text_prompt(render_with_media):
+def test_developer_instruction_image_is_preserved(render_with_media):
     prompt = render_with_media(
         [
             {"role": "developer", "content": [_image("red")]},
             {"role": "user", "content": "question"},
+        ]
+    )
+    assert "<｜deepseek_image｜>" in prompt["prompt"]
+    assert prompt["multi_modal_uuids"]["image"] == ["red"]
+    assert prompt["multi_modal_data"]["image"][0].getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_nonleading_developer_image_still_drops_with_history(render_with_media):
+    prompt = render_with_media(
+        [
+            {"role": "user", "content": "first question"},
+            {"role": "developer", "content": [_image("red")]},
+            {"role": "user", "content": "next question"},
         ]
     )
     assert "<｜deepseek_image｜>" not in prompt["prompt"]
