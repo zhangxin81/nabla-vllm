@@ -130,11 +130,11 @@ publish bounded comments or issues. They cannot merge, approve, change source
 or run PR code. All workflows have a ten-minute timeout. Issue/PR/log text is
 untrusted data, and it cannot authorize additional tools or access.
 
-The compiled files are generated with **gh-aw v1.2.2**. Edit the Markdown source,
+The compiled files are generated with **gh-aw v1.4.8**. Edit the Markdown source,
 compile and commit both the source and generated `.lock.yml` files:
 
 ```bash
-gh extension install github/gh-aw --pin v1.2.2
+gh extension install github/gh-aw --pin v1.4.8
 gh aw version
 gh aw compile --no-check-update --strict --schedule-seed zhangxin81/nabla-vllm
 ```
