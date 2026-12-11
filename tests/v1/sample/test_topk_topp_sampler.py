@@ -1211,7 +1211,7 @@ class TestTritonTopkTopp:
     ("top_k", "top_p", "temperature", "measured", "expected"),
     [
         # A row with a top-k above 256, below the vocab size, and a temperature
-        # above 0 and below 0.25.
+        # above 0 and below 0.2.
         (
             np.full(224, 1000),
             np.ones(224),
@@ -1222,7 +1222,7 @@ class TestTritonTopkTopp:
         (
             np.full(224, 257),
             np.ones(224),
-            np.full(224, 0.24),
+            np.full(224, 0.19),
             True,
             TopKTopPRoute.QRITA,
         ),
@@ -1256,11 +1256,11 @@ class TestTritonTopkTopp:
             True,
             TopKTopPRoute.EXACT,
         ),
-        # A temperature of 0.25 or more, or 0 (greedy: the logits are not scaled).
+        # A temperature of 0.2 or more, or 0 (greedy: the logits are not scaled).
         (
             np.full(224, 1000),
             np.ones(224),
-            np.full(224, 0.25),
+            np.full(224, 0.2),
             True,
             TopKTopPRoute.EXACT,
         ),
@@ -1300,7 +1300,7 @@ def test_route_top_k_top_p(
 ):
     """The Qrita kernel is chosen on a GPU where it was measured, for a batch
     where a row has a top-k of at least 257, below the vocab size, and a
-    temperature above 0 and below 0.25."""
+    temperature above 0 and below 0.2."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: measured)

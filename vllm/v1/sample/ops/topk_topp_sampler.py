@@ -25,18 +25,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # The exact kernel keeps up to 256 logits per row through its levels and sends a larger
-# top-k to its histogram rounds, which take a slow path when a row's logits span more
-# than about 272 nats. The logits of the model measured span 28 to 48 nats, so that
-# starts below a temperature of 0.2; QRITA_MAX_TEMPERATURE leaves a margin for a row
-# with a wider span. On a GPU where the two kernels were compared (H100, with the real
-# logits of the model, vocab 248320, 90 to 465 rows), the Qrita kernel takes 0.05x to
-# 0.19x of the time of the exact kernel for such a batch. Every other batch takes the
-# exact kernel, which is 1.1x to 8x faster than the Qrita kernel with a top-k of at
-# most 256, 1.4x to 12x faster with a top-p (where the Qrita kernel is also at times
-# off the reference cut), and 1.3x to 3.7x faster with a larger top-k at a temperature
-# of 0.2 or more.
+# top-k to its histogram rounds, which fall to a slow path when the k-th best logit of
+# a row lies more than about 240 nats below the row max, after the temperature scaling.
+# On the real logits of the model measured (vocab 248320, 5 to 465 rows) that distance
+# is at most 38.6 nats, so the slow path starts below a temperature of about 0.15;
+# QRITA_MAX_TEMPERATURE leaves a margin for a row whose k-th logit lies up to 48 nats
+# below its max. On the GPU where the two kernels were compared (H100), the Qrita
+# kernel takes 0.07x to 0.44x of the time of the exact kernel below that crossover.
+# Every other batch takes the exact kernel, which is 1.1x to 8x faster than the Qrita
+# kernel with a top-k of at most 256, 1.4x to 12x faster with a top-p (where the Qrita
+# kernel is also at times off the reference cut), and 1.3x to 3.7x faster with a larger
+# top-k at a temperature of 0.2 or more.
 QRITA_MIN_TOP_K = 257
-QRITA_MAX_TEMPERATURE = 0.25
+QRITA_MAX_TEMPERATURE = 0.2
 
 
 class TopKTopPRoute(enum.IntEnum):
