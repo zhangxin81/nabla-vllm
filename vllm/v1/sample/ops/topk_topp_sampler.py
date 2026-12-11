@@ -25,19 +25,23 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # The exact kernel keeps up to 256 logits per row through its levels and sends a larger
-# top-k to its histogram rounds, which fall to a slow path when the k-th best logit of
-# a row lies more than about 240 nats below the row max, after the temperature scaling.
-# On the real logits of the model measured (vocab 248320, 5 to 465 rows) that distance
-# is at most 38.6 nats, so the slow path starts below a temperature of about 0.15;
-# QRITA_MAX_TEMPERATURE leaves a margin for a row whose k-th logit lies up to 48 nats
-# below its max. On the GPU where the two kernels were compared (H100), the Qrita
-# kernel takes 0.07x to 0.44x of the time of the exact kernel below that crossover.
-# Every other batch takes the exact kernel, which is 1.1x to 8x faster than the Qrita
-# kernel with a top-k of at most 256, 1.4x to 12x faster with a top-p (where the Qrita
-# kernel is also at times off the reference cut), and 1.3x to 3.7x faster with a larger
-# top-k at a temperature of 0.2 or more.
+# top-k to its histogram rounds, which take a slow path (6 to 10 ms per call on an H100)
+# when the k-th best logit of a row lies hundreds of nats below the row max, after the
+# temperature scaling. On 13 batches of real logits of the model measured (vocab 248320,
+# 90 to 465 rows) that slow path is on for 6 batches at a temperature of 0.13, for at
+# most 2 of them from 0.135 up to 0.1425, and for none at 0.145 and above. The Qrita
+# kernel takes 0.8 to 3.9 ms whatever the temperature. At 0.13 and below it has the
+# lower mean (2.0 ms against 3.4 ms) and maximum (3.8 ms against 10.2 ms); from 0.135
+# to 0.1425 the exact kernel has the lower mean and median (1.4 to 1.6 ms and 0.9 ms
+# against 2.0 ms and 1.9 ms) although its maximum is higher on the batches that take
+# the slow path; at 0.145 and above the exact kernel is 1.5 to 2.8 times faster than the
+# Qrita kernel on every batch. So a batch with a top-k above 256 takes the Qrita kernel
+# for its top-k below the crossover temperature measured for its vocab, and the exact
+# kernel for every other batch. A vocab that was not measured keeps the wider margin of
+# 0.2, which covers a row whose k-th logit lies up to about 50 nats below its max.
 QRITA_MIN_TOP_K = 257
 QRITA_MAX_TEMPERATURE = 0.2
+QRITA_MAX_TEMPERATURE_MEASURED = {248320: 0.132}
 
 
 class TopKTopPRoute(enum.IntEnum):
@@ -64,15 +68,19 @@ def route_top_k_top_p(
 ) -> TopKTopPRoute:
     """The route for a batch with the per-row `top_k`, `top_p` and `temperature`
     (one entry per row): QRITA when a row has a top-k above 256, below the vocab
-    size, and a temperature above 0 and below `QRITA_MAX_TEMPERATURE`, and EXACT
+    size, and a temperature above 0 and below the crossover temperature of its
+    vocab (`QRITA_MAX_TEMPERATURE` for a vocab that was not measured), and EXACT
     for every other batch."""
     if not _route_measured():
         return TopKTopPRoute.EXACT
+    max_temperature = QRITA_MAX_TEMPERATURE_MEASURED.get(
+        vocab_size, QRITA_MAX_TEMPERATURE
+    )
     cold_large_k = (
         (top_k >= QRITA_MIN_TOP_K)
         & (top_k < vocab_size)
         & (temperature > 0.0)
-        & (temperature < QRITA_MAX_TEMPERATURE)
+        & (temperature < max_temperature)
     )
     if np.any(cold_large_k):
         return TopKTopPRoute.QRITA

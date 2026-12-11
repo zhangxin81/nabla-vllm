@@ -145,7 +145,8 @@ def test_qrita_route_from_sampling_params(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """The Qrita kernel is chosen for a batch where a request has a top-k above
-    256 and a temperature above 0 and below 0.25."""
+    256 and a temperature above 0 and below the crossover of its vocab (0.2 for
+    the vocab of this test, which was not measured)."""
     from vllm.v1.sample.ops import topk_topp_sampler
 
     monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: True)
@@ -156,6 +157,36 @@ def test_qrita_route_from_sampling_params(
     states.apply_staged_writes()
 
     idx_np = np.arange(len(params), dtype=np.int32)
+    idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
+    assert states.get_top_k_top_p(idx_gpu, idx_np)[2] is expected
+
+
+@pytest.mark.parametrize(
+    ("temperature", "expected"),
+    [
+        pytest.param(0.12, TopKTopPRoute.QRITA, id="below-measured-crossover"),
+        pytest.param(0.14, TopKTopPRoute.EXACT, id="above-measured-crossover"),
+        pytest.param(0.19, TopKTopPRoute.EXACT, id="below-unmeasured-margin"),
+    ],
+)
+def test_qrita_route_uses_the_crossover_measured_for_the_vocab(
+    temperature: float,
+    expected: TopKTopPRoute,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A vocab whose logits were measured uses its own crossover temperature: on the
+    real logits of vocab 248320 the exact kernel is the faster one from 0.135 on."""
+    from vllm.v1.sample.ops import topk_topp_sampler
+
+    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: True)
+    sampler = _make_sampler(vocab_size=248320)
+    sampler.add_request(
+        0, sampling_params=SamplingParams(top_k=1000, temperature=temperature)
+    )
+    states = sampler.sampling_states
+    states.apply_staged_writes()
+
+    idx_np = np.arange(1, dtype=np.int32)
     idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
     assert states.get_top_k_top_p(idx_gpu, idx_np)[2] is expected
 
