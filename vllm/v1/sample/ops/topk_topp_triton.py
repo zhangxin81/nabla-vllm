@@ -370,6 +370,9 @@ def _levels_kernel(
     for start in range(lo, hi, BLOCK):
         idx = start + offs
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        # A NaN logit ranks below every finite one: it must not reach the maxima or
+        # the sum, or the top-p cut of the row could not be placed.
+        x = tl.where(x == x, x, -float("inf"))
         group_max = tl.max(tl.reshape(x, [BLOCK // 16, 16]), 1)
         group = start // 16 + tl.arange(0, BLOCK // 16)
         tl.store(level1_row + group, group_max, mask=group < groups)
