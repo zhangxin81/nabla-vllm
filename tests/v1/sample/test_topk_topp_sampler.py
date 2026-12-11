@@ -952,6 +952,24 @@ class TestTritonTopkTopp:
         )
         _assert_exact_filter(source, actual, k, None)
 
+    @pytest.mark.parametrize("k_none", [False, True])
+    def test_exact_nan_with_top_p_only(self, k_none):
+        """NaN orders as -inf also when only top-p cuts the row."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 1000
+        source = torch.randn(8, vocab, generator=self.generator) * 5
+        source[1, 7] = float("nan")
+        source[2, :] = float("nan")
+        source[3, ::640] = float("nan")
+        k = None if k_none else torch.full((8,), vocab, dtype=torch.int32)
+        p = torch.full((8,), 0.95, dtype=torch.float32)
+        actual = apply_top_k_top_p_triton(source.clone(), k, p)
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k, p)
+
     def test_exact_nucleus_past_a_refined_pick(self):
         """A top-p-only nucleus of ~120 tokens over 300 near-tied maxima (one per
         supergroup of 256), each with a runner-up in another group. The tier refines
