@@ -28,6 +28,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.platforms import current_platform
 from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor
 
 from ...conftest import HfRunner, VllmRunner
 
@@ -38,6 +39,16 @@ NONE = BatchLogprobsComposition.NONE
 SAMPLE = BatchLogprobsComposition.SAMPLE
 PROMPT = BatchLogprobsComposition.PROMPT
 SAMPLE_PROMPT = BatchLogprobsComposition.SAMPLE_PROMPT
+TRACE_TOKEN_ID = 100
+
+
+class _MaskTraceTokenLogitsProcessor(LogitsProcessor):
+    """Mask the trace token so replay ranks a `-inf` logit."""
+
+    def apply(self, logits: torch.Tensor, ctx) -> torch.Tensor:
+        logits[:, TRACE_TOKEN_ID] = float("-inf")
+        return logits
+
 
 # On ROCm, floating-point reductions in attention and GEMM kernels are
 # non-associative and sensitive to batch geometry. If the ref LLM and
@@ -1617,6 +1628,77 @@ def test_token_logprobs_large_batch_int64_row_offset():
     assert torch.allclose(logprobs[last, 0], ref, atol=1e-2), (
         f"logprob {logprobs[last, 0].item()} != ref {ref.item()}"
     )
+
+
+def test_trace_replay_rank_masks_padding_for_neg_inf_logit(tmp_path):
+    """Public trace replay rank must ignore padding for a -inf token."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+
+    from transformers import Qwen4ExpConfig
+
+    # Nabla accepts Qwen4Exp and DeepSeek-V4.1 only; this is the smallest
+    # text-only Qwen4Exp that starts (same shape as test_qsa_reference.py).
+    Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config={
+            "hidden_size": 256,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "indexer_n_heads": 8,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "vocab_size": 128,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "output_gate_type": "sigmoid",
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "hc_lowrank": 28,
+            "mtp_num_hidden_layers": 0,
+        },
+    ).save_pretrained(tmp_path)
+    processor = "tests.v1.sample.test_logprobs:_MaskTraceTokenLogitsProcessor"
+    with VllmRunner(
+        str(tmp_path),
+        language_model_only=True,
+        skip_tokenizer_init=True,
+        load_format="dummy",
+        dtype="bfloat16",
+        max_model_len=16,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.1,
+        enforce_eager=True,
+        enable_trace_replay=True,
+        logprobs_mode="processed_logits",
+        logits_processors=[processor],
+    ) as runner:
+        result = runner.llm.generate(
+            {"prompt_token_ids": [1, 2, 3, 4]},
+            SamplingParams(
+                temperature=0,
+                max_tokens=1,
+                logprobs=0,
+                ignore_eos=True,
+                detokenize=False,
+                trace_decode_token_ids=[TRACE_TOKEN_ID],
+            ),
+        )[0]
+        vocab_size = runner.llm.llm_engine.vllm_config.model_config.get_vocab_size()
+
+    logprobs = result.outputs[0].logprobs
+    assert logprobs is not None
+    assert logprobs[0] is not None
+    rank = logprobs[0][TRACE_TOKEN_ID].rank
+    assert rank is not None
+    assert rank == vocab_size
 
 
 @pytest.mark.parametrize("split_topk", [False, True])
