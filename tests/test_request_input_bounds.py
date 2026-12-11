@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Protocol
 from unittest.mock import Mock
 
@@ -31,12 +32,19 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs.engine import embeds_input, mm_input
 from vllm.multimodal.inputs import PlaceholderRange
-from vllm.sampling_params import BeamSearchParams
+from vllm.sampling_params import (
+    MAX_NUM_ALLOWED_TOKEN_IDS,
+    MAX_NUM_LOGIT_BIAS_TOKENS,
+    MAX_NUM_STOP_TOKEN_IDS,
+    BeamSearchParams,
+)
 from vllm.tokenizers import (
     deepseek_v4_encoding,
     deepseek_v32_encoding,
     deepseek_v41_encoding,
 )
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.input_processor import InputProcessor
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
@@ -316,6 +324,139 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
 
     assert params.stop_token_ids == [42, 7, 9]
     assert params.all_stop_token_ids == {7, 9, 42}
+
+
+# --- Sampler row widths: oversized lists are rejected before the engine ----
+
+
+def _generation_processor(vocab_size: int, eos_token_id: int | None = None):
+    model_config = Mock(
+        max_model_len=2048,
+        max_logprobs=20,
+        logits_processors=None,
+        is_diffusion=False,
+        return_sampling_mask=False,
+        runner_type="generate",
+        supports_multimodal_inputs=False,
+        enable_trace_replay=False,
+    )
+    model_config.get_vocab_size.return_value = vocab_size
+    model_config.try_get_generation_config.return_value = {}
+    config = Mock(
+        model_config=model_config,
+        speculative_config=None,
+        structured_outputs_config=None,
+        watermark_config=None,
+        reasoning_config=None,
+    )
+    config._check_supports_watermarking.return_value = False
+    renderer = Mock(tokenizer=None)
+    renderer.get_eos_token_id.return_value = eos_token_id
+    return InputProcessor(config, renderer, mm_registry=Mock())
+
+
+def _admit(processor: Mock, params: SamplingParams):
+    prompt = {"type": "token", "prompt_token_ids": [1, 2, 3]}
+    return InputProcessor.process_inputs(
+        processor, "req", prompt, params, ("generate",)
+    )
+
+
+def _sized(field: str, size: int) -> list[int] | dict[int, float]:
+    if field == "allowed_token_ids":
+        return list(range(size))
+    return {i: 1.0 for i in range(size)}
+
+
+@pytest.mark.parametrize("field", ["allowed_token_ids", "logit_bias"])
+def test_sampler_row_width_overflow_rejected_before_engine_submission(field: str):
+    """Lists wider than the per-request sampler row are rejected at admission.
+
+    The sampler raises a bare `ValueError` for them, which kills EngineCore.
+    """
+    processor = _generation_processor(vocab_size=65536)
+
+    with pytest.raises(VLLMValidationError, match="max size") as exc_info:
+        _admit(processor, SamplingParams(**{field: _sized(field, 1025)}))
+
+    assert exc_info.value.parameter == field
+    assert exc_info.value.value == 1025
+
+    request = _admit(processor, SamplingParams(**{field: _sized(field, 1024)}))
+    assert getattr(request.sampling_params, field) == _sized(field, 1024)
+
+
+def test_stop_token_ids_overflow_after_eos_merge_rejected_before_engine_submission():
+    """The stop-ID row is filled only when `min_tokens > 0`, after EOS is merged."""
+    processor = _generation_processor(vocab_size=65536, eos_token_id=2)
+    # 128 user IDs that exclude EOS, so the merged set holds 129.
+    stop_token_ids = list(range(3, 131))
+
+    with pytest.raises(VLLMValidationError, match="stop token IDs") as exc_info:
+        _admit(
+            processor,
+            SamplingParams(stop_token_ids=stop_token_ids, min_tokens=1),
+        )
+
+    assert exc_info.value.parameter == "stop_token_ids"
+    assert exc_info.value.value == 129
+
+    # One fewer user ID leaves room for EOS.
+    request = _admit(
+        processor,
+        SamplingParams(stop_token_ids=stop_token_ids[:127], min_tokens=1),
+    )
+    assert len(request.sampling_params.all_stop_token_ids) == 128
+
+    # Without min_tokens the row is never filled, so the same IDs are accepted.
+    request = _admit(processor, SamplingParams(stop_token_ids=stop_token_ids))
+    assert request.sampling_params.all_stop_token_ids == set(stop_token_ids) | {2}
+
+
+def test_engine_core_admission_rejects_oversized_sampler_lists():
+    """EngineCore checks the limits itself, before touching any engine state."""
+    core = EngineCore.__new__(EngineCore)
+    core.mm_receiver_cache = None
+    core.vllm_config = Mock(watermark_config=None)
+    request = EngineCoreRequest(
+        request_id="req",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(allowed_token_ids=list(range(1025))),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+
+    with pytest.raises(VLLMValidationError, match="parameter=allowed_token_ids"):
+        core.preprocess_add_request(request)
+
+
+@pytest.mark.parametrize(
+    ("field", "size", "min_tokens", "rejected"),
+    [
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS, 0, False),
+        ("allowed_token_ids", MAX_NUM_ALLOWED_TOKEN_IDS + 1, 0, True),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS, 0, False),
+        ("logit_bias", MAX_NUM_LOGIT_BIAS_TOKENS + 1, 0, True),
+        # min_tokens buffers the stop token IDs plus EOS, and only it does.
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS - 1, 1, False),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 1, True),
+        ("stop_token_ids", MAX_NUM_STOP_TOKEN_IDS, 0, False),
+    ],
+)
+def test_sampler_limits(field, size, min_tokens, rejected):
+    """The EngineCore admission check matches the sampler's row widths."""
+    ids = list(range(size))
+    value = dict.fromkeys(ids, 1.0) if field == "logit_bias" else ids
+    params = SamplingParams(**{field: value}, min_tokens=min_tokens)
+    params.update_from_generation_config({}, eos_token_id=size)
+
+    error = pytest.raises(VLLMValidationError, match=f"parameter={field}")
+    with error if rejected else nullcontext():
+        params.validate_sampler_limits()
 
 
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------

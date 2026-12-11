@@ -144,6 +144,7 @@ fn media_order_excludes_dropped_historical_developer_content() {
     let renderer = DeepSeekV41ChatRenderer::default();
     let request = ChatRequest {
         messages: vec![
+            ChatMessage::user("old question"),
             ChatMessage::developer(vec![image_part("historical-image")], None),
             ChatMessage::user("question"),
         ],
@@ -317,7 +318,9 @@ fn image_part(uuid: &str) -> ChatContentPart {
 fn maps_reasoning_effort_to_reference_numeric_budget() {
     for (effort, budget) in [
         (None, 75),
+        (Some(EffortValue::from("minimal")), 50),
         (Some(EffortValue::from("low")), 50),
+        (Some(EffortValue::from("medium")), 75),
         (Some(EffortValue::from("high")), 75),
         (Some(EffortValue::from("xhigh")), 75),
         (Some(EffortValue::from("max")), 100),
@@ -340,7 +343,9 @@ fn accepts_numeric_template_effort_with_top_level_precedence() {
         (json!(1), 1),
         (json!(42), 42),
         (json!(100), 100),
+        (json!("minimal"), 50),
         (json!("low"), 50),
+        (json!("medium"), 75),
     ] {
         let mut request = request();
         request.chat_options.template_kwargs.insert("reasoning_effort".into(), effort);
@@ -386,8 +391,7 @@ fn enabling_with_none_inherits_deployment_effort_and_reports_numeric_control() {
 #[test]
 fn rejects_undefined_effort_names_and_invalid_numeric_budgets() {
     for effort in [
-        json!("medium"),
-        json!("minimal"),
+        json!("unsupported"),
         json!(-1),
         json!(0),
         json!(101),
@@ -396,12 +400,6 @@ fn rejects_undefined_effort_names_and_invalid_numeric_budgets() {
     ] {
         let mut request = request();
         request.chat_options.template_kwargs.insert("reasoning_effort".into(), effort);
-        let error = DeepSeekV41ChatRenderer::default().render(&request).unwrap_err();
-        assert!(error.is_request_validation_error());
-    }
-    for effort in [EffortValue::from("minimal"), EffortValue::from("medium")] {
-        let mut request = request();
-        request.chat_options.reasoning_effort = Some(effort);
         let error = DeepSeekV41ChatRenderer::default().render(&request).unwrap_err();
         assert!(error.is_request_validation_error());
     }
@@ -429,7 +427,7 @@ fn leading_system_in_chat_mode_uses_system_token() {
 }
 
 #[test]
-fn system_after_dropped_developer_becomes_leading_system() {
+fn leading_developer_before_system_is_preserved() {
     let mut request = ChatRequest {
         messages: vec![
             ChatMessage::developer("old policy", None),
@@ -437,11 +435,11 @@ fn system_after_dropped_developer_becomes_leading_system() {
         ],
         ..ChatRequest::for_test()
     };
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys"]
+    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nold policy<｜System｜>sys<｜Assistant｜><think>"]
         .assert_eq(&render(&request));
 
     request.messages.push(ChatMessage::user("question"));
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys<｜User｜>question<｜Assistant｜><think>"]
+    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nold policy<｜System｜>sys<｜User｜>question<｜Assistant｜><think>"]
         .assert_eq(&render(&request));
 }
 

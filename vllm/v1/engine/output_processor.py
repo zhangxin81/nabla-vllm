@@ -250,13 +250,26 @@ class RequestState:
 
         # Streaming input queue
         self.streaming_input = stream_input
+        # Wait for the first output before merging a chunk the core may drop.
+        self.pending_prompt_update: StreamingUpdate | None = None
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
+        # A completed chunk may be followed by the final input marker later.
+        self.pending_finish_reason: FinishReason | None = None
+        self.pending_stop_reason: int | str | None = None
 
-    def apply_streaming_update(self, update: StreamingUpdate) -> None:
-        # Apply the update to the request state.
+    def start_streaming_update(self, update: StreamingUpdate) -> None:
         self.streaming_input = not update.final
+        self.pending_finish_reason = None
+        self.pending_stop_reason = None
+        self.pending_prompt_update = update
+        if self.stats is not None:
+            self.stats.arrival_time = update.arrival_time
+        self.is_prefilling = True
+
+    def extend_streaming_prompt(self, update: StreamingUpdate) -> None:
+        # Apply the update to the request state.
         # TODO also include relevant output tokens in new prompt here
         #     (match scheduler behavior).
         if update.prompt:
@@ -269,9 +282,6 @@ class RequestState:
             self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
         assert self.prompt_token_ids is not None
         self.prompt_len = len(self.prompt_token_ids)
-        if self.stats is not None:
-            self.stats.arrival_time = update.arrival_time
-        self.is_prefilling = True
 
     @classmethod
     def from_new_request(
@@ -363,7 +373,14 @@ class RequestState:
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
         error: RequestError | None = None,
+        *,
+        streaming_update_dropped: bool = False,
     ) -> RequestOutput | PoolingRequestOutput | None:
+        if (update := self.pending_prompt_update) is not None:
+            if not streaming_update_dropped:
+                self.extend_streaming_prompt(update)
+            self.pending_prompt_update = None
+
         finished = finish_reason is not None
         final_only = self.output_kind == RequestOutputKind.FINAL_ONLY
 
@@ -703,11 +720,20 @@ class OutputProcessor:
             # Final request - just mark completion, don't add its dummy tokens.
             if req_state.input_chunk_queue is None:
                 # Engine already finished - emit final output and clean up.
+                final_output = None
+                if req_state.pending_finish_reason is not None:
+                    final_output = req_state.make_request_output(
+                        new_token_ids=[],
+                        pooling_output=None,
+                        finish_reason=req_state.pending_finish_reason,
+                        stop_reason=req_state.pending_stop_reason,
+                    )
                 self._finish_request(req_state)
                 if req_state.queue is not None:
-                    # Emit a final output with finished=True
-                    # to unblock the generate() loop.
-                    req_state.queue.put(STREAM_FINISHED)
+                    if final_output is not None:
+                        req_state.queue.put(final_output)
+                    else:
+                        req_state.queue.put(STREAM_FINISHED)
             elif req_state.input_chunk_queue:
                 req_state.input_chunk_queue[-1].final = True
             else:
@@ -720,9 +746,9 @@ class OutputProcessor:
             arrival_time=request.arrival_time,
         )
 
-        # Apply request updates now if the last input already completed.
+        # Start the next turn immediately if the previous turn already finished.
         if req_state.input_chunk_queue is None:
-            req_state.apply_streaming_update(update)
+            req_state.start_streaming_update(update)
             req_state.input_chunk_queue = deque()
         else:
             # Queue the streaming update otherwise.
@@ -847,6 +873,9 @@ class OutputProcessor:
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
             )
+            if streaming_chunk_boundary and finish_reason is not None:
+                req_state.pending_finish_reason = finish_reason
+                req_state.pending_stop_reason = stop_reason
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
@@ -857,6 +886,7 @@ class OutputProcessor:
                 kv_transfer_params,
                 ec_transfer_params,
                 error=request_error,
+                streaming_update_dropped=engine_core_output.streaming_update_dropped,
             ):
                 if streaming_chunk_boundary:
                     request_output.finished = False
@@ -873,7 +903,7 @@ class OutputProcessor:
                 if streaming_chunk_boundary:
                     if req_state.input_chunk_queue:
                         update = req_state.input_chunk_queue.popleft()
-                        req_state.apply_streaming_update(update)
+                        req_state.start_streaming_update(update)
                     else:
                         req_state.input_chunk_queue = None
                 else:

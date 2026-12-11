@@ -22,6 +22,9 @@ from vllm.config.cache import CacheConfig
 from vllm.config.kernel import KernelConfig
 from vllm.config.model import ModelConfig
 from vllm.forward_context import set_forward_context
+from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
+    TorchFP8ScaledMMLinearKernel,
+)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -792,6 +795,48 @@ def test_model_load_and_run(
         set_forward_context(None, vllm_config, num_tokens=input_ids.numel()),
     ):
         model(input_ids, positions, None)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and is_quant_method_supported("fp8")),
+    reason="Needs CUDA FP8 support.",
+)
+def test_torch_fp8_linear_falls_back_for_dims_not_divisible_by_16(
+    monkeypatch, dist_init, workspace_init, default_vllm_config
+) -> None:
+    """torch._scaled_mm on CUDA rejects K or N not divisible by 16, so with the
+    kernels ahead of it disabled, a row-parallel layer with K=3080 runs on the
+    next kernel instead of failing in the forward."""
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    monkeypatch.setenv(
+        "VLLM_DISABLED_KERNELS",
+        "FlashInferFP8ScaledMMLinearKernel,CutlassFP8ScaledMMLinearKernel,"
+        "B12xTensorFP8ScaledMMLinearKernel",
+    )
+    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    quant_config = Fp8Config()
+    with torch.device("cuda"):
+        linear = RowParallelLinear(
+            3080,
+            256,
+            bias=False,
+            quant_config=quant_config,
+            params_dtype=torch.bfloat16,
+            return_bias=False,
+        )
+    with torch.no_grad():
+        linear.weight.copy_(torch.randn(linear.weight.shape, device="cuda"))
+        linear.weight_scale.fill_(1.0)
+    linear.quant_method.process_weights_after_loading(linear)
+
+    assert isinstance(linear.quant_method, Fp8LinearMethod)
+    assert not isinstance(linear.quant_method.fp8_linear, TorchFP8ScaledMMLinearKernel)
+    x = torch.randn(4, 3080, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        hidden_states = linear(x)
+
+    assert torch.isfinite(hidden_states).all()
 
 
 @pytest.mark.skipif(

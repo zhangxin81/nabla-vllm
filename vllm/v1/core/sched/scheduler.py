@@ -1334,7 +1334,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
-                    break
+                    if self.connector is None:
+                        break
+                    # Keep scanning for connector lookups and async KV loads.
+                    # This request waits only for capacity, so is not deferred.
+                    skip_request(request_queue)
+                    self.deferred_waiting.discard(request)
+                    continue
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
                     if did_prefix_cache_lookup:
@@ -1399,7 +1405,10 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
                         if num_new_tokens == 0:
-                            break
+                            # Less than one block of budget is left. Defer this
+                            # request; a shorter one behind it may still fit.
+                            skip_request(request_queue)
+                            continue
                         if (
                             pad_spec_decode
                             and num_new_tokens != 1 + self.num_spec_tokens
@@ -1991,7 +2000,12 @@ class Scheduler(SchedulerInterface):
         # End the reply to each dropped update with an empty turn.
         for req in self.dropped_streaming_updates:
             outputs[req.client_index].append(
-                EngineCoreOutput(req.request_id, [], finish_reason=FinishReason.LENGTH)
+                EngineCoreOutput(
+                    req.request_id,
+                    [],
+                    finish_reason=FinishReason.LENGTH,
+                    streaming_update_dropped=True,
+                )
             )
         self.dropped_streaming_updates.clear()
 

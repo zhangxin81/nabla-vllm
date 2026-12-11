@@ -12,6 +12,7 @@ permissions:
   issues: read
   actions: read
 engine: copilot
+model-routing: false
 timeout-minutes: 10
 tools:
   github:

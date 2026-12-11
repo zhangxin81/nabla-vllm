@@ -10,11 +10,13 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.models.qwen4_exp.nvidia import model as qwen4_model
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
@@ -123,6 +125,39 @@ def test_sm90_prefill_graph_coverage_preserves_explicit_limits(tmp_path):
     assert explicit.max_prefill_cudagraph_capture_tokens == 512
     assert max(explicit.prefill_cudagraph_capture_token_sizes) == 512
     assert explicit.decode_cudagraph_capture_request_sizes == [1, 8, 32, 40, 64, 128]
+
+
+def test_sm90_prefill_graph_limit_is_wider_on_h100(tmp_path):
+    """On SM90, `qwen4_exp` captures prefill graphs up to 4096 tokens on H100.
+
+    H20 keeps the 1024 limit: the wider limit is measured on H100 only.
+    """
+    config = Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=_text_config(ple_layer_ids=[]),
+    )
+    config.save_pretrained(tmp_path)
+    args = dict(
+        model=str(tmp_path),
+        max_model_len=8192,
+        max_num_seqs=128,
+        max_num_batched_tokens=8192,
+        language_model_only=True,
+    )
+    resolved = EngineArgs(**args).create_engine_config().compilation_config
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(90):
+        expected = 4096 if "H100" in current_platform.get_device_name() else 1024
+        assert resolved.max_prefill_cudagraph_capture_tokens == expected
+        assert max(resolved.prefill_cudagraph_capture_token_sizes) == expected
+    explicit = (
+        EngineArgs(
+            **args,
+            compilation_config={"max_prefill_cudagraph_capture_tokens": 1024},
+        )
+        .create_engine_config()
+        .compilation_config
+    )
+    assert explicit.max_prefill_cudagraph_capture_tokens == 1024
 
 
 @pytest.mark.parametrize("workers, expected", [(None, 4), (1, 1), (8, 8)])
@@ -484,3 +519,49 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls, tmp_path) 
         torch.tensor([0, 2, 5], dtype=torch.int32),
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+def test_hc_sp_shards_rows_keeps_small_eager_forwards_replicated(tmp_path):
+    """A batch replayed from a CUDA graph shards from the token threshold; an
+    eager batch below the host-bound row count stays replicated, and without
+    CUDA graphs every batch follows the eager rule."""
+    shards = qwen4_model.hc_sp_shards_rows
+    eager_min = qwen4_model.HC_SP_EAGER_MIN_TOKENS
+    # Batches up to 1024 tokens are replayed from a CUDA graph.
+    assert not shards(19, 20, 1024)
+    assert shards(20, 20, 1024)
+    assert shards(1024, 20, 1024)
+    # Larger batches run eagerly.
+    assert not shards(1025, 20, 1024)
+    assert not shards(eager_min - 1, 20, 1024)
+    assert shards(eager_min, 20, 1024)
+    assert shards(8192, 20, 1024)
+    # Without CUDA graphs every batch is eager.
+    assert not shards(20, 20, 0)
+    assert not shards(eager_min - 1, 20, 0)
+    assert shards(eager_min, 20, 0)
+    # A threshold of 0 shards every forward.
+    assert shards(1, 0, 0)
+    assert shards(1, 0, 1024)
+
+    config = Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=_text_config(ple_layer_ids=[]),
+    )
+    config.save_pretrained(tmp_path)
+    args = dict(
+        model=str(tmp_path),
+        max_model_len=2048,
+        max_num_seqs=128,
+        max_num_batched_tokens=1024,
+        language_model_only=True,
+    )
+    graph_tokens = qwen4_model.get_hc_sp_graph_tokens
+    resolved = EngineArgs(**args).create_engine_config()
+    if resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
+        assert graph_tokens(resolved) == 0
+    else:
+        limit = resolved.compilation_config.max_prefill_cudagraph_capture_tokens
+        assert limit is not None and graph_tokens(resolved) == limit > 0
+    eager = EngineArgs(**args, enforce_eager=True).create_engine_config()
+    assert graph_tokens(eager) == 0
