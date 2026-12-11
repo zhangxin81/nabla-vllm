@@ -251,6 +251,35 @@ def test_python_argument_conversion_and_partial_values():
     }
 
 
+def test_deepseek_v41_config_disables_arg_structural_chars():
+    config = deepseek_v41_config()
+    assert config.arg_structural_chars is None
+
+
+def test_streaming_argument_deltas_are_incremental_without_buffering():
+    tokenizer, tokens = tokenizer_for(CALLS, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    deltas = replay_streaming(
+        parser,
+        tokens,
+        chunk_size=1,
+        finished_on_last=True,
+        tools=DUMMY_TOOLS,
+    )
+    hang_idx = next(i for i, (_, t) in enumerate(tokens) if t == "杭")
+    zhou_idx = next(i for i, (_, t) in enumerate(tokens) if t == "州")
+
+    def streamed_arguments(delta):
+        return [
+            call.function.arguments
+            for call in delta.tool_calls or []
+            if call.function and call.function.arguments
+        ]
+
+    assert streamed_arguments(deltas[hang_idx]) == ["杭"]
+    assert streamed_arguments(deltas[zhou_idx]) == ["州"]
+
+
 @pytest.mark.parametrize(
     "partial_tag", ['<｜DSML｜ parameter name="j', "<｜DSML｜ parameter na"]
 )

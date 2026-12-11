@@ -71,11 +71,13 @@ from vllm.v1.kv_cache_interface import (
 from ..common.qsa import Qwen4ExpQSAMetadata, Qwen4ExpQSAMetadataBuilder
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa import _is_sm90
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_prefill_deepgemm import (
     deepgemm_prefill_supported,
     reserve_deepgemm_prefill,
 )
+from .ops.qsa_tile_union import tile_union_supported
 from .qsa_indexer import QSAIndexer
 
 
@@ -215,7 +217,6 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             req_id_per_token=common_attn_metadata.token_to_req_indices(
                 self.token_to_req_buffer
             ),
-            query_start_loc=common_attn_metadata.query_start_loc,
             prefill=prefill,
         )
 
@@ -361,6 +362,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 use_prefill_config,
                 out,
                 output_gate,
+                query_start_loc=attn_metadata.query_start_loc,
+                seq_lens=attn_metadata.seq_lens,
+                max_seq_len=attn_metadata.max_seq_len,
             )
             return output
 
@@ -438,6 +442,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         output: torch.Tensor,
         output_gate: torch.Tensor,
         valid_counts: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        max_seq_len: int = 0,
     ) -> None:
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         k_scale = v_scale = None
@@ -476,6 +483,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
             v_scale=v_scale,
             output_gate=output_gate,
             valid_counts=valid_counts,
+            query_start_loc=query_start_loc,
+            seq_lens=seq_lens,
+            max_seq_len=max_seq_len,
         )
 
 
@@ -678,6 +688,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # MTP skip_topk steps reuse rows frozen from step 0; the valid count
         # is a row column, so compaction/reuse keep it paired with the content.
         self.topk_indices_buffer = topk_indices_buffer
+        if (
+            index_group is None
+            and _is_sm90()
+            and tile_union_supported(self.num_heads, self.num_kv_heads)
+        ):
+            from .ops.qsa_tile_union import reserve_tile_union_scratch
+
+            # Reserved before the memory profile, so the KV cache sizing
+            # accounts for it.
+            reserve_tile_union_scratch(
+                topk_indices_buffer.device,
+                max_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+                max_requests=vllm_config.scheduler_config.max_num_seqs,
+                max_context_tokens=model_config.max_model_len,
+                selection_width=self.indexer.output_width,
+            )
 
         static_context = vllm_config.compilation_config.static_forward_context
         if self.layer_name in static_context:

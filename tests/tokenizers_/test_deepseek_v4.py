@@ -1,18 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+import copy
+import functools
 import json
+import string
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import torch
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    models,
+)
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
+from transformers import TokenizersBackend
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.chat_utils import parse_chat_messages
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
+from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
-from vllm.tokenizers.deepseek_v4 import get_deepseek_v4_tokenizer
+from vllm.tokenizers import deepseek_v4 as deepseek_v4_mod
+from vllm.tokenizers.deepseek_v4 import (
+    _cut_plain_region,
+    _is_piece_boundary,
+    get_deepseek_v4_tokenizer,
+)
+from vllm.tokenizers.deepseek_v4_encoding import IMAGE_PLACEHOLDER
+from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
 from vllm.tokenizers.registry import TokenizerRegistry
+from vllm.utils.async_utils import make_async
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "deepseek_v4"
 
@@ -642,8 +666,6 @@ def test_deepseek_v4_attaches_request_tools_to_first_system_message_only():
 
 
 def test_deepseek_v4_request_tools_do_not_mutate_caller_messages():
-    import copy
-
     messages = [
         {"role": "system", "content": "You are helpful."},
         {"role": "user", "content": "Weather in Paris?"},
@@ -653,3 +675,611 @@ def test_deepseek_v4_request_tools_do_not_mutate_caller_messages():
     _tokenizer().apply_chat_template(messages, tools=_request_tools(), tokenize=False)
 
     assert messages == snapshot
+
+
+_V4_TINY_CHARS = sorted(
+    set(string.ascii_letters + string.digits + " \n\"'`\\(){}[]:,.-_=*#!?/<>|｜▁")
+)
+_V4_REF = "<｜ref｜>"
+_V4_ADDED_TOKENS = [
+    IMAGE_PLACEHOLDER,
+    "<think>",
+    "</think>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜latest_reminder｜>",
+    "｜DSML｜",
+    _V4_REF,
+]
+
+
+def _v4_tiny_tokenizer(
+    with_added: bool = True,
+    *,
+    added_token_kwargs: dict[str, Any] | None = None,
+) -> TokenizersBackend:
+    merges = [("a", "<"), (">", "b"), (" ", "<"), ("\n", "<")]
+    vocab = {"<unk>": 0, **{c: i + 1 for i, c in enumerate(_V4_TINY_CHARS)}}
+    for left, right in merges:
+        vocab[left + right] = len(vocab)
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token="<unk>"))
+    if with_added:
+        kw = {"special": False, "normalized": False, **(added_token_kwargs or {})}
+        tok.add_tokens([AddedToken(t, **kw) for t in _V4_ADDED_TOKENS])
+    return TokenizersBackend(tokenizer_object=tok)
+
+
+_V4_ID = _v4_tiny_tokenizer().get_added_vocab()
+_V4_TOK = get_deepseek_v4_tokenizer(_v4_tiny_tokenizer())
+_V4_USER = {"role": "user", "content": "go"}
+
+
+def _v4_tool_call(name: str, arguments: str = "{}") -> dict[str, Any]:
+    return {
+        "id": name,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _v4_tool_turn(call=None, result="ok", **assistant):
+    call = call or _v4_tool_call("f")
+    return [
+        _V4_USER,
+        {"role": "assistant", "content": None, "tool_calls": [call], **assistant},
+        {"role": "tool", "tool_call_id": call["id"], "content": result},
+    ]
+
+
+_V4_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "f",
+        "description": "d",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+
+_V4_FIELDS = {
+    "system": lambda v: ([{"role": "system", "content": v}, _V4_USER], None),
+    "developer": lambda v: ([_V4_USER, {"role": "developer", "content": v}], None),
+    "user": lambda v: ([{"role": "user", "content": v}], None),
+    "user_part": lambda v: (
+        [{"role": "user", "content": [{"type": "text", "text": v}]}],
+        None,
+    ),
+    "latest_reminder": lambda v: (
+        [{"role": "latest_reminder", "content": v}, _V4_USER],
+        None,
+    ),
+    "content_blocks": lambda v: (
+        [
+            {
+                "role": "user",
+                "content": v,
+                "content_blocks": [{"type": "text", "text": v}],
+            }
+        ],
+        None,
+    ),
+    "tool_result": lambda v: (_v4_tool_turn(result=v), None),
+    "tool_result_part": lambda v: (
+        _v4_tool_turn(result=[{"type": "text", "text": v}]),
+        None,
+    ),
+    "assistant": lambda v: (
+        [
+            _V4_USER,
+            {"role": "assistant", "content": v},
+            {"role": "user", "content": "x"},
+        ],
+        None,
+    ),
+    "reasoning": lambda v: (_v4_tool_turn(reasoning=v), None),
+    "reasoning_content": lambda v: (_v4_tool_turn(reasoning_content=v), None),
+    "tool_call_name": lambda v: (_v4_tool_turn(_v4_tool_call("f" + v)), None),
+    "tool_call_args_val": lambda v: (
+        _v4_tool_turn(_v4_tool_call("f", json.dumps({"x": v}))),
+        None,
+    ),
+    "tool_call_args_key": lambda v: (
+        _v4_tool_turn(_v4_tool_call("f", json.dumps({v: 1}))),
+        None,
+    ),
+    "tool_call_args_double": lambda v: (
+        _v4_tool_turn(_v4_tool_call("f", json.dumps(json.dumps({"x": v})))),
+        None,
+    ),
+    "request_tools": lambda v: (
+        [_V4_USER],
+        [{**_V4_TOOL, "function": {**_V4_TOOL["function"], "description": v}}],
+    ),
+    "message_tools": lambda v: (
+        [
+            _V4_USER,
+            {
+                "role": "developer",
+                "content": "dev",
+                "tools": [
+                    {
+                        **_V4_TOOL,
+                        "function": {**_V4_TOOL["function"], "description": v},
+                    }
+                ],
+            },
+        ],
+        None,
+    ),
+    "response_format": lambda v: (
+        [
+            {"role": "system", "content": "s", "response_format": {"description": v}},
+            _V4_USER,
+        ],
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("field", _V4_FIELDS)
+@pytest.mark.parametrize("token", [IMAGE_PLACEHOLDER, "</think>", _V4_REF])
+def test_deepseek_v4_reserved_tokens_in_text_are_plain_text(field, token):
+    """Reserved tokens in client text are encoded as plain text; only grounding
+    tokens in assistant content and reasoning remain special."""
+    special = token == _V4_REF and field in (
+        "assistant",
+        "reasoning",
+        "reasoning_content",
+    )
+
+    def render(value: str, tokenize: bool):
+        messages, tools = _V4_FIELDS[field](value)
+        kwargs = {"tools": tools} if tools else {}
+        return _V4_TOK.apply_chat_template(
+            messages, tokenize=tokenize, drop_thinking=False, **kwargs
+        )
+
+    text = f"a {token} b"
+    extra = render(text, True).count(_V4_ID[token]) - render("x", True).count(
+        _V4_ID[token]
+    )
+    assert extra == special
+    rendered = render(text, False)
+    assert text in rendered
+    assert "\ue000" not in rendered
+    assert "\ue001" not in rendered
+
+
+def test_deepseek_v4_image_part_keeps_special_token_while_text_is_escaped():
+    ids = _V4_TOK.apply_chat_template(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "file:///a.png"}},
+                    {"type": "text", "text": f"literal {IMAGE_PLACEHOLDER}"},
+                ],
+            }
+        ],
+        tokenize=True,
+        thinking=False,
+    )
+    assert ids.count(_V4_ID[IMAGE_PLACEHOLDER]) == 1
+
+
+def test_deepseek_v4_anti_injection_does_not_mutate_caller_inputs():
+    messages = [
+        {"role": "user", "content": "a <think> b"},
+        {
+            "role": "assistant",
+            "reasoning": "r </think>",
+            "tool_calls": [_v4_tool_call("c1", json.dumps({"x": "<｜User｜>"}))],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "</think>"},
+    ]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "f",
+                "description": "<｜User｜>",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    expected = copy.deepcopy((messages, tools))
+    _V4_TOK.apply_chat_template(messages, tools=tools, tokenize=True)
+    assert (messages, tools) == expected
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_deepseek_v4_renderer_forces_tokenize_for_rust_tokenizer(is_async):
+    renderer = DeepseekV4Renderer.__new__(DeepseekV4Renderer)
+    renderer.model_config = _model_config()
+    renderer.tokenizer = _V4_TOK
+    renderer._apply_chat_template_async = make_async(renderer._apply_chat_template)
+    messages = [{"role": "user", "content": "a </think> b"}]
+    params = ChatParams(chat_template_kwargs={"tokenize": False, "thinking": False})
+
+    if is_async:
+        _, prompt = asyncio.run(renderer.render_messages_async(messages, params))
+    else:
+        _, prompt = renderer.render_messages(messages, params)
+
+    ids = cast(dict[str, Any], prompt)["prompt_token_ids"]
+    expected = _V4_TOK.apply_chat_template(messages, tokenize=True, thinking=False)
+    assert ids == expected
+    # Only the template's closing </think>, not the injected one.
+    assert ids.count(_V4_ID["</think>"]) == 1
+
+
+class _SpyPlainTokenizer:
+    def __init__(self, inner):
+        self._inner = inner
+        self.batch_calls: list[list[str]] = []
+        self.single_calls: list[str] = []
+
+    def encode(self, text: str, add_special_tokens: bool = False):
+        self.single_calls.append(text)
+        return self._inner.encode(text, add_special_tokens=add_special_tokens)
+
+    def encode_batch_fast(self, texts: list[str], add_special_tokens: bool = False):
+        self.batch_calls.append(list(texts))
+        return self._inner.encode_batch_fast(
+            texts, add_special_tokens=add_special_tokens
+        )
+
+
+def _install_plain_spy(monkeypatch: pytest.MonkeyPatch) -> list[_SpyPlainTokenizer]:
+    from vllm.tokenizers import deepseek_v41 as deepseek_v41_mod
+
+    orig_make = deepseek_v4_mod._make_plain_tokenizer_state
+    spies: list[_SpyPlainTokenizer] = []
+
+    def spy_make(tok, dialect):
+        inner_fn = orig_make(tok, dialect)
+
+        @functools.cache
+        def wrapped():
+            plain, can_split, can_cut = inner_fn()
+            spy = _SpyPlainTokenizer(plain)
+            spies.append(spy)
+            return spy, can_split, can_cut
+
+        return wrapped
+
+    monkeypatch.setattr(deepseek_v4_mod, "_make_plain_tokenizer_state", spy_make)
+    monkeypatch.setattr(deepseek_v41_mod, "_make_plain_tokenizer_state", spy_make)
+    return spies
+
+
+def _long_clean_messages() -> list[dict[str, str]]:
+    chunk = "alpha beta gamma delta epsilon zeta eta theta " * 12
+    return [
+        {"role": "system", "content": "System prompt " + chunk},
+        {"role": "user", "content": "User turn one " + chunk},
+        {
+            "role": "assistant",
+            "reasoning": "Reason " + chunk,
+            "content": "Ans " + chunk,
+        },
+        {"role": "user", "content": "User turn two " + chunk},
+    ]
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_deepseek_v4_parallel_clean_path_is_bit_exact_and_truncates(monkeypatch, side):
+    spies = _install_plain_spy(monkeypatch)
+    base = _v4_tiny_tokenizer()
+    tok = get_deepseek_v4_tokenizer(base)
+    tok.truncation_side = side
+
+    messages = _long_clean_messages()
+    prompt_str = tok.apply_chat_template(messages, tokenize=False, drop_thinking=False)
+    assert len(prompt_str) >= 1024
+
+    ids = tok.apply_chat_template(messages, tokenize=True, drop_thinking=False)
+    expected = base.encode(prompt_str, add_special_tokens=False)
+    assert ids == expected
+    assert len(spies) == 1
+    assert len(spies[0].batch_calls) == 1
+    assert len(spies[0].batch_calls[0]) >= 2
+    assert all(spies[0].batch_calls[0])
+
+    cut = tok.apply_chat_template(
+        messages,
+        tokenize=True,
+        drop_thinking=False,
+        truncation=True,
+        max_length=25,
+    )
+    assert cut == (expected[-25:] if side == "left" else expected[:25])
+
+
+@pytest.mark.parametrize("flag", ["single_word", "lstrip", "rstrip"])
+def test_deepseek_v4_clean_path_falls_back_when_added_token_has_flags(
+    monkeypatch, flag
+):
+    spies = _install_plain_spy(monkeypatch)
+    base = _v4_tiny_tokenizer(added_token_kwargs={flag: True})
+    tok = get_deepseek_v4_tokenizer(base)
+    messages = _long_clean_messages()
+    prompt_str = tok.apply_chat_template(messages, tokenize=False, drop_thinking=False)
+    ids = tok.apply_chat_template(messages, tokenize=True, drop_thinking=False)
+    assert ids == base.encode(prompt_str, add_special_tokens=False)
+    assert len(spies) == 1
+    assert spies[0].batch_calls == []
+
+
+def test_deepseek_v4_fake_hf_tokenizer_fallback_for_long_prompt():
+    tok = _tokenizer()
+    messages = _long_clean_messages()
+    ids = tok.apply_chat_template(messages, tokenize=True, drop_thinking=False)
+    prompt_str = tok.apply_chat_template(messages, tokenize=False, drop_thinking=False)
+    assert len(prompt_str) >= 1024
+    assert ids == [len(prompt_str)]
+
+
+def _dsv4_pretokenized_tokenizer() -> TokenizersBackend:
+    """A byte-level BPE with the pre-tokenizer of the DeepSeek-V4 tokenizer.
+
+    The merges join a punctuation mark or a space with the newline after it,
+    which the pre-tokenizer keeps in one piece.
+    """
+    vocab = {c: i for i, c in enumerate(ByteLevel.alphabet())}
+    merges = [
+        ("\u0120", "a"),
+        ("a", "b"),
+        ("e", "r"),
+        ("t", "h"),
+        (".", "\u010a"),
+        ("\u0120", "\u010a"),
+        ("\u010a", "\u010a"),
+    ]
+    for left, right in merges:
+        vocab[left + right] = len(vocab)
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges, unk_token=None))
+    splits = [
+        Split(Regex(part["pattern"]["Regex"]), "isolated")
+        for part in deepseek_v4_mod._DSV4_PRE_TOKENIZER["pretokenizers"]
+        if part["type"] == "Split"
+    ]
+    tok.pre_tokenizer = Sequence(
+        [
+            *splits,
+            ByteLevel(add_prefix_space=False, trim_offsets=True, use_regex=False),
+        ]
+    )
+    tok.add_tokens(
+        [AddedToken(t, special=False, normalized=False) for t in _V4_ADDED_TOKENS]
+    )
+    return TokenizersBackend(tokenizer_object=tok)
+
+
+def _long_single_message() -> list[dict[str, str]]:
+    paragraph = (
+        "Section 12.5 covers the kernel.\n"
+        "The launch takes 3.2 ms on an H100; see table 7.\n\n"
+        "这一段说明分词的切分位置。数字 12345 和标点，句号。\n"
+        "A line that ends with a space. \nand one with <|think|> inside.\n"
+    )
+    return [{"role": "user", "content": paragraph * 1100}]
+
+
+def test_cut_plain_region_cuts_only_after_letter_or_digit():
+    text = "word " * 4000 + ".\nx"
+    pieces = _cut_plain_region(text)
+    assert "".join(pieces) == text
+    assert len(pieces) == 2
+    start = len(pieces[0])
+    assert _is_piece_boundary(text, start)
+    assert pieces[0].endswith("word") and pieces[1].startswith(" ")
+
+    # No boundary near the target: the text stays whole.
+    assert _cut_plain_region("a" * 17000 + " b") == ["a" * 17000 + " b"]
+    assert _cut_plain_region("a" * 20000) == ["a" * 20000]
+    assert _cut_plain_region("short text") == ["short text"]
+
+
+def test_deepseek_v4_long_single_message_is_cut_and_bit_exact(monkeypatch):
+    spies = _install_plain_spy(monkeypatch)
+    base = _dsv4_pretokenized_tokenizer()
+    tok = get_deepseek_v4_tokenizer(base)
+    messages = _long_single_message()
+
+    prompt_str = tok.apply_chat_template(messages, tokenize=False)
+    ids = tok.apply_chat_template(messages, tokenize=True)
+    assert ids == base.encode(prompt_str, add_special_tokens=False)
+    assert len(spies[0].batch_calls) == 1
+    # The message is about 200K characters: about 24 pieces plus the template.
+    assert 24 <= len(spies[0].batch_calls[0]) <= 40
+    assert all(spies[0].batch_calls[0])
+
+
+def test_deepseek_v4_other_pre_tokenizer_leaves_regions_whole(monkeypatch):
+    spies = _install_plain_spy(monkeypatch)
+    base = _v4_tiny_tokenizer()
+    tok = get_deepseek_v4_tokenizer(base)
+    messages = [{"role": "user", "content": "alpha beta " * 3000}]
+
+    prompt_str = tok.apply_chat_template(messages, tokenize=False)
+    ids = tok.apply_chat_template(messages, tokenize=True)
+    assert ids == base.encode(prompt_str, add_special_tokens=False)
+    # The reasoning-effort text and the user message: the message is not cut.
+    assert len(spies[0].batch_calls) == 1
+    assert len(spies[0].batch_calls[0]) == 2
+
+
+def _thinking_prompt_with_reasoning(reasoning):
+    """Render a tool-calling conversation whose first assistant turn has `reasoning`."""
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    assistant = {"role": "assistant", "content": "On it."}
+    if reasoning is not None:
+        assistant["reasoning"] = reasoning
+
+    return _tokenizer().apply_chat_template(
+        [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Weather?"},
+            assistant,
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        tools=tools,
+        tokenize=False,
+        reasoning_effort="high",
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["", None])
+def test_deepseek_v4_no_empty_thinking_block_for_reasoningless_turn(reasoning):
+    """An assistant turn without reasoning is encoded chat-style.
+
+    Declaring tools disables `drop_thinking`, so every prior assistant turn keeps its
+    thinking block. When the client did not send reasoning back for a turn there is
+    nothing to put in that block, and emitting `<think></think>` produces a sequence
+    that appears in none of the reference encoding's expected outputs.
+    """
+    prompt = _thinking_prompt_with_reasoning(reasoning)
+
+    assert "<think></think>" not in prompt
+    assert "<｜Assistant｜></think>On it." in prompt
+    # The generation prompt must still open a real thinking block.
+    assert prompt.endswith("<｜Assistant｜><think>")
+
+
+def test_deepseek_v4_keeps_thinking_block_when_reasoning_present():
+    """Turns that do carry reasoning are unchanged."""
+    prompt = _thinking_prompt_with_reasoning("Let me check the forecast.")
+
+    assert "<｜Assistant｜><think>Let me check the forecast.</think>On it." in prompt
+    assert "<think></think>" not in prompt
+    assert prompt.endswith("<｜Assistant｜><think>")
+
+
+@pytest.fixture(params=[get_deepseek_v4_tokenizer, get_deepseek_v41_tokenizer])
+def policy_tokenizer(request):
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    )
+    return request.param(tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("tools", "kwargs"),
+    [
+        (None, {}),
+        ([], {}),
+        (_request_tools(), {}),
+        (None, {"thinking": False}),
+        (None, {"drop_thinking": False}),
+        (None, {"reasoning_effort": "none"}),
+    ],
+    ids=["omitted", "empty", "tools", "chat", "keep-thinking", "no-reasoning"],
+)
+def test_leading_policy_developer_only_converts_when_dropped(
+    policy_tokenizer, tools, kwargs
+):
+    """Repair dropped instructions without changing healthy native prompts."""
+    messages = [
+        {"role": "developer", "content": "DEVELOPER_POLICY: answer briefly."},
+        {"role": "user", "content": "OK."},
+    ]
+    snapshot = copy.deepcopy(messages)
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tools=tools, tokenize=False, **kwargs
+    )
+    assert "DEVELOPER_POLICY: answer briefly." in prompt
+    drops_history = (
+        not tools
+        and kwargs.get("thinking", True)
+        and kwargs.get("drop_thinking", True)
+        and kwargs.get("reasoning_effort") != "none"
+    )
+    if drops_history:
+        expected = policy_tokenizer.apply_chat_template(
+            [{**messages[0], "role": "system"}, messages[1]],
+            tools=tools,
+            tokenize=False,
+            **kwargs,
+        )
+        assert prompt == expected
+    else:
+        assert "<｜User｜>DEVELOPER_POLICY: answer briefly." in prompt
+    assert messages == snapshot
+
+
+@pytest.mark.parametrize(
+    ("policy_tokenizer", "prefix", "separator"),
+    [
+        (get_deepseek_v4_tokenizer, "<｜begin▁of▁sentence｜>", "\n\n"),
+        (
+            get_deepseek_v41_tokenizer,
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+            ),
+            "<｜System｜>",
+        ),
+    ],
+    indirect=["policy_tokenizer"],
+    ids=["v4", "v41"],
+)
+@pytest.mark.parametrize(
+    ("roles_and_text", "expected_body"),
+    [
+        (
+            [("developer", "P1"), ("developer", "P2"), ("user", "Q")],
+            "P1{separator}P2<｜User｜>Q<｜Assistant｜><think>",
+        ),
+        (
+            [("system", "SYS"), ("developer", "P1"), ("developer", "P2")],
+            "SYS{separator}P1<｜User｜>P2<｜Assistant｜><think>",
+        ),
+        (
+            [("developer", "P1"), ("system", "SYS"), ("user", "Q")],
+            "P1{separator}SYS<｜User｜>Q<｜Assistant｜><think>",
+        ),
+    ],
+    ids=["adjacent-developers", "native-tail", "following-system"],
+)
+def test_leading_policy_prefix_is_preserved(
+    policy_tokenizer, prefix, separator, roles_and_text, expected_body
+):
+    messages = [{"role": role, "content": text} for role, text in roles_and_text]
+    snapshot = copy.deepcopy(messages)
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tokenize=False, reasoning_effort="low"
+    )
+    assert prompt == prefix + expected_body.format(separator=separator)
+    assert messages == snapshot
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [],
+        [{"role": "user", "content": "Question."}],
+        [
+            {"role": "user", "content": "Question."},
+            {"role": "assistant", "content": "Answer.", "reasoning": "OLD_REASONING"},
+        ],
+    ],
+    ids=["developer-only", "after-user", "after-assistant"],
+)
+def test_nonleading_or_final_developer_keeps_native_turn(policy_tokenizer, history):
+    messages = [*history, {"role": "developer", "content": "Latest instruction."}]
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tokenize=False, reasoning_effort="low"
+    )
+    assert prompt.endswith("<｜User｜>Latest instruction.<｜Assistant｜><think>")
+    assert "OLD_REASONING" not in prompt

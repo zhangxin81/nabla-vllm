@@ -24,6 +24,40 @@ slot capacities. Prefix-checkpoint retention decides which token positions can
 be resumed; it does not set the physical page width. See
 [specialized hybrid-cache management](../design/specialized_hybrid_cache.md).
 
+## Qwen3.8-Flash-Next KV cache block size
+
+Qwen3.8-Flash-Next packs the KV and indexer pages of every QSA layer into one
+block row. The attention block size is set so that this row holds one GDN cycle
+(three GDN states) per QSA layer, which lets a GDN layer group fill its blocks.
+With MTP speculative decoding and FP8 KV at TP4 the block size is 336 tokens;
+sizing the row against a single QSA layer gave 1664. A larger `--block-size` is
+kept.
+
+The smaller block lowers what each request reserves. On four H100s at TP4 with
+MTP `num_speculative_tokens` 4, FP8 KV and prefix caching off, a request with a
+1K context reserves 168 MiB instead of 261 MiB, and the server reports 23.8%
+more KV tokens (`GPU KV cache size` 2,814,651 instead of 2,272,980).
+
+The gain depends on what limits the number of running requests:
+
+- **KV cache capacity.** With 256 concurrent 1K-input requests, 256 concurrent
+  4K-input requests and 128 requests producing 8K outputs, output throughput
+  rose 20.5%, 9.0% and 8.3% in one round, because more requests ran at once
+  (127 to 196, 117 to 175 and 127 to 128).
+- **`--max-num-seqs` below that capacity.** With 64 concurrent requests, output
+  throughput was −1.2% to +5.2% (mean of three server processes per block size)
+  and the forward step takes the same time, so the block size does not help
+  here.
+
+To use the earlier block size:
+
+```bash
+vllm serve /path/to/Qwen3.8-Flash-Next-FP8 --block-size 1664
+```
+
+These numbers were measured on H100 TP4 without expert parallelism. Prefix
+caching, P/D disaggregation and H20 were not measured with the 336-token block.
+
 ## Optimization Levels
 
 ### H100 UE8M0 MoE activation
@@ -227,6 +261,38 @@ they do not measure TP8 or H20 4P4D serving. See the
 [complete Qwen validation](../benchmarks/nabla-vllm/qwen-qsa-20261124.md)
 for per-run data, negative results and excluded runs.
 
+### Tile-Union QSA Prefill Kernel on H100
+
+On H100, a large QSA prefill call can read the union of the 4-token blocks
+selected by the rows of a tile once, instead of reading each row's selection on
+its own. Adjacent rows of one request select mostly the same blocks, so the
+union is about 1.6 times the blocks of a single row at 8K tokens and 2.5 times
+at 16K.
+
+Selection is automatic and adds no CLI option. The kernel serves a call when
+all of these hold:
+
+- The GPU is SM90 and the call is a prefill call with logical indices.
+- Each rank has at most 8 query heads per KV head, which is the TP4 and TP8
+  split of Qwen3.8-Flash-Next. At 12 query heads per KV head (TP1 and TP2) the
+  kernel is slower and stays off.
+- The step has at least 6144 prefill rows with an FP8 KV cache, or 5120 rows
+  with a BF16 KV cache. Smaller steps are bound by CPU launch time and keep the
+  per-row kernel.
+- Within a call, a tile whose rows select more than 1200 blocks (FP8) or 1400
+  blocks (BF16) keeps the per-row kernel. This is the usual case for rows past
+  about 16K tokens.
+
+The kernel reserves about 108 MiB of scratch memory at
+`--max-num-batched-tokens 8192 --max-num-seqs 128 --max-model-len 32768`, before
+the KV cache size is computed.
+
+On 4xH100 with `Qwen/Qwen3.8-Flash-Next-FP8`, TP4, MTP with 4 speculative
+tokens and an FP8 KV cache, eager prefill steps of 6144 to 8192 rows were 2.9%
+to 3.7% faster. Serving 16K-token prompts at concurrency 64 improved output
+throughput by 1.73% and mean TTFT by 2.44%. Prompts of 32K tokens and
+decode-heavy traffic were unchanged.
+
 ## Parallelism Strategies
 
 vLLM supports multiple parallelism strategies that can be combined to optimize performance across different hardware configurations.
@@ -252,40 +318,75 @@ For models that are too large to fit on a single GPU (like 70B parameter models)
 ### Qwen3.8-Flash-Next HC Sequence Parallelism
 
 `--enable-hc-sp` shards Qwen3.8-Flash-Next's hyper-connection (HC) and
-per-layer embedding (PLE) computation across TP ranks. It reduces replicated
-prefill work, but its gather/scatter operations can add latency at small batches.
+per-layer embedding (PLE) computation across TP ranks. Each rank then runs
+those kernels on its share of the token rows, and the per-layer TP all-reduce
+becomes an all-gather before attention and a reduce-scatter after it. The
+gather and scatter cost more than the sharded kernels save when a forward
+carries few tokens, so a forward with fewer than 20 tokens keeps the HC rows
+replicated and all-reduces the attention and MoE outputs instead.
 
-On a single SM90 node, optionally enable `hc_sp_small_batch_fallback`, a boolean
-field in `--additional-config`, to keep HC token rows replicated when the
-physical token count is smaller than TP:
+An eager forward has a second limit. Below 6144 tokens it is bound by its
+host launches (134–149 ms per target forward on H100 at TP4), and sharding the
+rows adds launches without reliably lowering the GPU time: a 1025-row prefill
+batch takes 6% longer and a 4096-row one 7.5% longer. Such a forward keeps the
+rows replicated as well. A forward replayed from a CUDA graph is not host-bound
+and shards from 20 tokens. A prefill batch is replayed from a CUDA graph when
+it has at most `max_prefill_cudagraph_capture_tokens` tokens; larger ones run
+eagerly. So in serving the rows are sharded for decode and verify steps, for
+prefill batches that a CUDA graph replays, and for prefill batches of at least
+6144 tokens.
+
+On 4×H100 at TP4 with MTP (4 draft tokens) and FP8 KV, one model step takes
+this long with `--enable-hc-sp`, relative to a run without it:
+
+| Forward | Tokens | Step time |
+| --- | --- | --- |
+| Verify, 1 request | 5 | unchanged (sharded: +7.7%) |
+| Verify, 2 requests | 10 | unchanged (sharded: +8.0%) |
+| Verify, 4 requests | 20 | −1.7% |
+| Verify, 8 requests | 40 | −2.8% |
+| Verify, 16 requests | 80 | +0.5% |
+| Verify, 32 requests | 160 | −1.0% |
+| Verify, 64 requests | 320 | −1.1% |
+| 8K prefill | 8192 | −10.8% |
+
+Without MTP, a decode step for 16 requests (16 tokens) is also unchanged
+(sharded: +1.6%), and a decode step for 20 requests (20 tokens) is −3.0%.
+
+The 80-token step is the one dip: with 20 rows per rank, the HC down
+projection takes the small-M kernel, which is slower there than the GEMM on
+80 replicated rows.
+
+The thresholds apply to the padded token count of each forward, so request
+concurrency or input length alone does not determine the path, and CUDA graph
+padding can move a batch above them. KV and recurrent cache ownership are
+unchanged across layouts.
+
+To change the token threshold, set `hc_sp_min_tokens`, an integer field in
+`--additional-config`. `0` shards every forward, including the small eager
+ones:
 
 ```bash
 vllm serve Qwen/Qwen3.8-Flash-Next-FP8 \
   --tensor-parallel-size 4 \
-  --enable-expert-parallel \
-  --moe-backend flashinfer_cutlass \
   --enable-hc-sp \
-  -cc.mode=0 \
-  --additional-config '{"hc_sp_small_batch_fallback": true}'
+  --additional-config '{"hc_sp_min_tokens": 0}'
 ```
 
-The fallback defaults to `false`; omitting it preserves static HC-SP behavior.
-EP is enabled in this example but is not a requirement of the fallback.
-Larger batches retain the existing SP path. Selection uses the padded token
-dimension of each model forward, so request concurrency or input length alone
-does not determine the path. CUDA graph padding can move a batch above the
-threshold. KV and recurrent cache ownership remain unchanged across layouts.
+Keeping the rows replicated requires DP=1, PP=1, no context parallelism, no
+MoE sequence parallelism, no LoRA, a MoE backend other than
+`deep_gemm_mega_moe`, and SM90. Elsewhere every forward is sharded.
+`torch.compile`, CUDA graphs and speculative decoding are supported. An
+explicit `hc_sp_min_tokens` that conflicts with these requirements fails
+during model construction.
 
-The fallback requires DP=1, PP=1, no context parallelism, no MoE sequence
-parallelism, no speculative decoding or LoRA, and a MoE backend other than
-`deep_gemm_mega_moe`. The example selects the validated `flashinfer_cutlass`
-backend. Use `-cc.mode=0` (`CompilationMode.NONE`) to disable `torch.compile`;
-CUDA graphs are supported.
-Unsupported explicit opt-ins fail during model construction.
+`vllm bench forward` and `--enforce-eager` run without the engine's CUDA
+graphs, so every forward there follows the eager rule; pass
+`--additional-config '{"hc_sp_min_tokens": 0}'` to measure the sharded kernels
+on small batches.
 
-Validation covers the FP8 checkpoint on 4×H20 at TP4/DP1/EP4. Benchmark the
-intended workload: the fallback targets small-batch decode communication and
-does not guarantee lower TTFT for every request.
+Both thresholds were measured on H100; benchmark the intended workload before
+relying on them for another GPU or TP size.
 
 ### Pipeline Parallelism (PP)
 
