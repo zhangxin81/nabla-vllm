@@ -201,6 +201,7 @@ def write_tiny_qwen4exp_model(path: str) -> str:
         hc_count=2,
         hc_lowrank=4,
         ple_layer_ids=[],
+        output_gate_type="silu",
         max_position_embeddings=131072,
     )
     config.architectures = ["Qwen4ExpForCausalLM"]
