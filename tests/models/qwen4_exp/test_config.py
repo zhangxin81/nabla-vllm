@@ -127,6 +127,39 @@ def test_sm90_prefill_graph_coverage_preserves_explicit_limits(tmp_path):
     assert explicit.decode_cudagraph_capture_request_sizes == [1, 8, 32, 40, 64, 128]
 
 
+def test_sm90_prefill_graph_limit_is_wider_on_h100(tmp_path):
+    """On SM90, `qwen4_exp` captures prefill graphs up to 4096 tokens on H100.
+
+    H20 keeps the 1024 limit: the wider limit is measured on H100 only.
+    """
+    config = Qwen4ExpConfig(
+        architectures=["Qwen4ExpForConditionalGeneration"],
+        text_config=_text_config(ple_layer_ids=[]),
+    )
+    config.save_pretrained(tmp_path)
+    args = dict(
+        model=str(tmp_path),
+        max_model_len=8192,
+        max_num_seqs=128,
+        max_num_batched_tokens=8192,
+        language_model_only=True,
+    )
+    resolved = EngineArgs(**args).create_engine_config().compilation_config
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(90):
+        expected = 4096 if "H100" in current_platform.get_device_name() else 1024
+        assert resolved.max_prefill_cudagraph_capture_tokens == expected
+        assert max(resolved.prefill_cudagraph_capture_token_sizes) == expected
+    explicit = (
+        EngineArgs(
+            **args,
+            compilation_config={"max_prefill_cudagraph_capture_tokens": 1024},
+        )
+        .create_engine_config()
+        .compilation_config
+    )
+    assert explicit.max_prefill_cudagraph_capture_tokens == 1024
+
+
 @pytest.mark.parametrize("workers, expected", [(None, 4), (1, 1), (8, 8)])
 def test_renderer_workers_resolve_for_target_generation(tmp_path, workers, expected):
     """Qwen generation parallelizes rendering while respecting an explicit size."""
