@@ -579,6 +579,17 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
     ]
 
 
+def test_batch_rejects_chat_template_tools():
+    with pytest.raises(VLLMValidationError, match="do not support tools") as exc_info:
+        BatchChatCompletionRequest(
+            messages=[[{"role": "user", "content": "Hello"}]],
+            chat_template_kwargs={
+                "tools": [{"type": "function", "function": {"name": "clock"}}],
+            },
+        )
+    assert exc_info.value.parameter == "chat_template_kwargs.tools"
+
+
 @pytest.mark.skip_global_cleanup
 def test_batch_rejects_kv_transfer_prompt_token_ids():
     """One pre-tokenized prompt cannot stand in for every conversation."""
