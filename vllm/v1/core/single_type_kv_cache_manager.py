@@ -2236,11 +2236,24 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            num_new_blocks = (
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id])
-            )
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
+                # Adopting an external hit: `allocate_external_computed_blocks`
+                # fills the table up to the hit's last block before this chunk's
+                # blocks, outside the per-step cap below.
+                num_skipped_blocks = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                num_local_blocks = max(num_skipped_blocks, len(new_computed_blocks))
+                num_hit_blocks = max(
+                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
+                )
+                num_external_blocks = num_hit_blocks - num_local_blocks
+                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
+            num_new_blocks = num_required_blocks - num_hit_blocks
             has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
@@ -2288,7 +2301,7 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
