@@ -394,6 +394,8 @@ The parameter is supported in both the Chat Completions API and the Responses AP
 
 When `include_reasoning=false`, vLLM also suppresses per-token metadata (logprobs and token IDs) to prevent leaking reasoning content through decoded token text in logprob entries or raw token IDs.
 
+`include_reasoning` only filters the response. With a reasoning parser and thinking enabled, a structured output request (`response_format` or `structured_outputs`) waits for the reasoning to end before its grammar applies, whether the reasoning is shown or hidden, and the constrained answer is returned in `content`.
+
 ### Chat Completions API
 
 ```python
