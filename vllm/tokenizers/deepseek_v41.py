@@ -38,7 +38,8 @@ def _normalize_messages(
     escape_assistant: Callable[[Any], Any],
 ) -> list[dict[str, Any]]:
     # vLLM additions to the reference: Responses API part types, image_pil,
-    # tool_reference, and ValueError (400) instead of the reference's asserts.
+    # refusal, tool_reference, and ValueError (400) instead of the reference's
+    # asserts.
     # A tool_reference renders as the tool name; `_add_updated_tool_schemas`
     # lists the referenced tools after the user turn.
     result: list[dict[str, Any]] = []
@@ -57,6 +58,15 @@ def _normalize_messages(
             raise ValueError(f"Invalid role: {role}")
         if "reasoning" in message:
             message["reasoning_content"] = message["reasoning"]
+        # As in the shared chat parser, a refusal replaces empty assistant content.
+        refusal = message.get("refusal")
+        if (
+            role == "assistant"
+            and isinstance(refusal, str)
+            and refusal
+            and not message.get("content")
+        ):
+            message["content"] = [{"type": "refusal", "refusal": refusal}]
 
         # Assistant text keeps the grounding tokens, as in deepseek-recipe.
         text_escape = escape_assistant if role == "assistant" else escape
@@ -70,6 +80,8 @@ def _normalize_messages(
                 part_type = block.get("type")
                 if part_type in ("text", "input_text", "output_text"):
                     parts.append(text_escape(block.get("text", "")))
+                elif part_type == "refusal":
+                    parts.append(text_escape(block.get("refusal", "")))
                 elif part_type in (
                     "image_url",
                     "input_image",
