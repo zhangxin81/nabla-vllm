@@ -15,7 +15,7 @@ from transformers import TokenizersBackend
 
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 
-from .deepseek_v4_encoding import encode_messages
+from .deepseek_v4_encoding import encode_messages, flatten_content_blocks
 from .hf import HfTokenizer, get_cached_tokenizer
 from .protocol import TokenizerLike
 
@@ -552,6 +552,45 @@ def get_deepseek_v4_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 drop_thinking=kwargs.get("drop_thinking", True),
                 reasoning_effort=reasoning_effort,
             )
+
+            if (
+                thinking_mode == "thinking"
+                and encode_config["drop_thinking"]
+                and not any(message.get("tools") for message in normalized)
+            ):
+                # Tool results become user entries before history cleanup.
+                last_user_index = next(
+                    (
+                        index
+                        for index in range(len(normalized) - 1, -1, -1)
+                        if normalized[index]["role"] in ("user", "developer", "tool")
+                    ),
+                    -1,
+                )
+                prefix_end = next(
+                    (
+                        index
+                        for index, message in enumerate(normalized)
+                        if message["role"] not in ("system", "developer")
+                    ),
+                    len(normalized),
+                )
+                for index in range(min(prefix_end, last_user_index)):
+                    message = normalized[index]
+                    content = flatten_content_blocks(message.get("content"))
+                    if message["role"] == "developer" and content:
+                        if index > 0:
+                            content = "\n\n" + content
+                        if (
+                            index + 1 < prefix_end
+                            and normalized[index + 1]["role"] == "system"
+                        ):
+                            content += "\n\n"
+                        normalized[index] = {
+                            **message,
+                            "role": "system",
+                            "content": content,
+                        }
 
             prompt_str = encode_messages(normalized, **encode_config)
             tokenizer_kwargs = {

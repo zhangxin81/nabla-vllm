@@ -18,6 +18,7 @@ from tokenizers import (
     Tokenizer,
     models,
 )
+from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import ByteLevel, Sequence, Split
 from transformers import TokenizersBackend
 
@@ -33,6 +34,7 @@ from vllm.tokenizers.deepseek_v4 import (
     get_deepseek_v4_tokenizer,
 )
 from vllm.tokenizers.deepseek_v4_encoding import IMAGE_PLACEHOLDER
+from vllm.tokenizers.deepseek_v41 import get_deepseek_v41_tokenizer
 from vllm.tokenizers.registry import TokenizerRegistry
 from vllm.utils.async_utils import make_async
 
@@ -1107,3 +1109,177 @@ def test_deepseek_v4_other_pre_tokenizer_leaves_regions_whole(monkeypatch):
     # The reasoning-effort text and the user message: the message is not cut.
     assert len(spies[0].batch_calls) == 1
     assert len(spies[0].batch_calls[0]) == 2
+
+
+def _thinking_prompt_with_reasoning(reasoning):
+    """Render a tool-calling conversation whose first assistant turn has `reasoning`."""
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    assistant = {"role": "assistant", "content": "On it."}
+    if reasoning is not None:
+        assistant["reasoning"] = reasoning
+
+    return _tokenizer().apply_chat_template(
+        [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Weather?"},
+            assistant,
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        tools=tools,
+        tokenize=False,
+        reasoning_effort="high",
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["", None])
+def test_deepseek_v4_no_empty_thinking_block_for_reasoningless_turn(reasoning):
+    """An assistant turn without reasoning is encoded chat-style.
+
+    Declaring tools disables `drop_thinking`, so every prior assistant turn keeps its
+    thinking block. When the client did not send reasoning back for a turn there is
+    nothing to put in that block, and emitting `<think></think>` produces a sequence
+    that appears in none of the reference encoding's expected outputs.
+    """
+    prompt = _thinking_prompt_with_reasoning(reasoning)
+
+    assert "<think></think>" not in prompt
+    assert "<｜Assistant｜></think>On it." in prompt
+    # The generation prompt must still open a real thinking block.
+    assert prompt.endswith("<｜Assistant｜><think>")
+
+
+def test_deepseek_v4_keeps_thinking_block_when_reasoning_present():
+    """Turns that do carry reasoning are unchanged."""
+    prompt = _thinking_prompt_with_reasoning("Let me check the forecast.")
+
+    assert "<｜Assistant｜><think>Let me check the forecast.</think>On it." in prompt
+    assert "<think></think>" not in prompt
+    assert prompt.endswith("<｜Assistant｜><think>")
+
+
+@pytest.fixture(params=[get_deepseek_v4_tokenizer, get_deepseek_v41_tokenizer])
+def policy_tokenizer(request):
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    )
+    return request.param(tokenizer)
+
+
+@pytest.mark.parametrize(
+    ("tools", "kwargs"),
+    [
+        (None, {}),
+        ([], {}),
+        (_request_tools(), {}),
+        (None, {"thinking": False}),
+        (None, {"drop_thinking": False}),
+        (None, {"reasoning_effort": "none"}),
+    ],
+    ids=["omitted", "empty", "tools", "chat", "keep-thinking", "no-reasoning"],
+)
+def test_leading_policy_developer_only_converts_when_dropped(
+    policy_tokenizer, tools, kwargs
+):
+    """Repair dropped instructions without changing healthy native prompts."""
+    messages = [
+        {"role": "developer", "content": "DEVELOPER_POLICY: answer briefly."},
+        {"role": "user", "content": "OK."},
+    ]
+    snapshot = copy.deepcopy(messages)
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tools=tools, tokenize=False, **kwargs
+    )
+    assert "DEVELOPER_POLICY: answer briefly." in prompt
+    drops_history = (
+        not tools
+        and kwargs.get("thinking", True)
+        and kwargs.get("drop_thinking", True)
+        and kwargs.get("reasoning_effort") != "none"
+    )
+    if drops_history:
+        expected = policy_tokenizer.apply_chat_template(
+            [{**messages[0], "role": "system"}, messages[1]],
+            tools=tools,
+            tokenize=False,
+            **kwargs,
+        )
+        assert prompt == expected
+    else:
+        assert "<｜User｜>DEVELOPER_POLICY: answer briefly." in prompt
+    assert messages == snapshot
+
+
+@pytest.mark.parametrize(
+    ("policy_tokenizer", "prefix", "separator"),
+    [
+        (get_deepseek_v4_tokenizer, "<｜begin▁of▁sentence｜>", "\n\n"),
+        (
+            get_deepseek_v41_tokenizer,
+            (
+                "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 "
+                "(range 1-100, the higher the value, "
+                "the more thorough the reasoning)\n\n"
+            ),
+            "<｜System｜>",
+        ),
+    ],
+    indirect=["policy_tokenizer"],
+    ids=["v4", "v41"],
+)
+@pytest.mark.parametrize(
+    ("roles_and_text", "expected_body"),
+    [
+        (
+            [("developer", "P1"), ("developer", "P2"), ("user", "Q")],
+            "P1{separator}P2<｜User｜>Q<｜Assistant｜><think>",
+        ),
+        (
+            [("system", "SYS"), ("developer", "P1"), ("developer", "P2")],
+            "SYS{separator}P1<｜User｜>P2<｜Assistant｜><think>",
+        ),
+        (
+            [("developer", "P1"), ("system", "SYS"), ("user", "Q")],
+            "P1{separator}SYS<｜User｜>Q<｜Assistant｜><think>",
+        ),
+    ],
+    ids=["adjacent-developers", "native-tail", "following-system"],
+)
+def test_leading_policy_prefix_is_preserved(
+    policy_tokenizer, prefix, separator, roles_and_text, expected_body
+):
+    messages = [{"role": role, "content": text} for role, text in roles_and_text]
+    snapshot = copy.deepcopy(messages)
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tokenize=False, reasoning_effort="low"
+    )
+    assert prompt == prefix + expected_body.format(separator=separator)
+    assert messages == snapshot
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        [],
+        [{"role": "user", "content": "Question."}],
+        [
+            {"role": "user", "content": "Question."},
+            {"role": "assistant", "content": "Answer.", "reasoning": "OLD_REASONING"},
+        ],
+    ],
+    ids=["developer-only", "after-user", "after-assistant"],
+)
+def test_nonleading_or_final_developer_keeps_native_turn(policy_tokenizer, history):
+    messages = [*history, {"role": "developer", "content": "Latest instruction."}]
+    prompt = policy_tokenizer.apply_chat_template(
+        messages, tokenize=False, reasoning_effort="low"
+    )
+    assert prompt.endswith("<｜User｜>Latest instruction.<｜Assistant｜><think>")
+    assert "OLD_REASONING" not in prompt

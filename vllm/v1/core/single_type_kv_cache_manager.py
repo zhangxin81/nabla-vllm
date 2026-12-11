@@ -2236,11 +2236,24 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            num_new_blocks = (
-                num_required_blocks
-                - len(new_computed_blocks)
-                - len(self.req_to_blocks[request_id])
-            )
+            req_blocks = self.req_to_blocks[request_id]
+            num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
+            num_external_blocks = 0
+            if total_computed_tokens > num_local_computed_tokens and not req_blocks:
+                # Adopting an external hit: `allocate_external_computed_blocks`
+                # fills the table up to the hit's last block before this chunk's
+                # blocks, outside the per-step cap below.
+                num_skipped_blocks = (
+                    self.get_num_skipped_tokens(total_computed_tokens)
+                    // self.block_size
+                )
+                num_local_blocks = max(num_skipped_blocks, len(new_computed_blocks))
+                num_hit_blocks = max(
+                    num_local_blocks, cdiv(total_computed_tokens, self.block_size)
+                )
+                num_external_blocks = num_hit_blocks - num_local_blocks
+                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
+            num_new_blocks = num_required_blocks - num_hit_blocks
             has_partial_hit = (
                 self._has_partial_local_hit(
                     new_computed_blocks, num_local_computed_tokens
@@ -2288,7 +2301,7 @@ class MambaManager(SingleTypeKVCacheManager):
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
-            return num_new_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -2626,7 +2639,15 @@ class MambaManager(SingleTypeKVCacheManager):
                 block_size=self.block_size,
                 replace_existing_hashes=True,
             )
-        if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+        # Full-block boundaries belong to ``cache_blocks``: it retains the
+        # reachable ones and skips blocks in ``_mid_block_states``, whose state
+        # is not their block end. Re-keying one here would publish that stale
+        # state under the full-block hash.
+        if (
+            num_tokens <= 0
+            or num_tokens % hash_block_size != 0
+            or num_tokens % self.block_size == 0
+        ):
             return None
         latest_prompt_hash_boundary = get_reusable_prefix_length(
             request.num_prompt_tokens,
@@ -2645,7 +2666,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return None
 
-        block_idx = cdiv(num_tokens, self.block_size) - 1
+        block_idx = num_tokens // self.block_size
         blocks = self.req_to_blocks[request.request_id]
         if block_idx >= len(blocks):
             return None
@@ -2664,7 +2685,7 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
-        if partial_hash is not None and num_tokens % self.block_size:
+        if partial_hash is not None:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx
             # Producer of this partial tail: the boundary state currently lives

@@ -133,7 +133,7 @@ def test_numeric_reasoning_effort(effort, budget):
     )
 
 
-@pytest.mark.parametrize("effort", ["medium", "minimal", -1, 0, 101, True, 1.5, []])
+@pytest.mark.parametrize("effort", ["unsupported", -1, 0, 101, True, 1.5, []])
 def test_invalid_effort_is_a_request_error(effort):
     with pytest.raises(ValueError, match="reasoning_effort"):
         render([{"role": "user", "content": "question"}], reasoning_effort=effort)
@@ -454,11 +454,24 @@ def test_tool_images_follow_rendered_order(render_with_media):
     ]
 
 
-def test_dropped_developer_only_image_leaves_no_image(render_with_media):
+def test_developer_instruction_image_is_preserved(render_with_media):
     prompt = render_with_media(
         [
             {"role": "developer", "content": [_image("red")]},
             {"role": "user", "content": "question"},
+        ]
+    )
+    assert "<｜deepseek_image｜>" in prompt["prompt"]
+    assert prompt["multi_modal_uuids"]["image"] == ["red"]
+    assert prompt["multi_modal_data"]["image"][0].getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_nonleading_developer_image_still_drops_with_history(render_with_media):
+    prompt = render_with_media(
+        [
+            {"role": "user", "content": "first question"},
+            {"role": "developer", "content": [_image("red")]},
+            {"role": "user", "content": "next question"},
         ]
     )
     assert "<｜deepseek_image｜>" not in prompt["prompt"]
@@ -918,3 +931,58 @@ def test_escaped_path_skips_empty_regions(monkeypatch):
         *(r for batch in spies[0].batch_calls for r in batch),
     ]
     assert all(all_regions)
+
+
+def _thinking_prompt_with_reasoning(reasoning):
+    """Render a tool-calling conversation whose first assistant turn has reasoning."""
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    assistant = {"role": "assistant", "content": "On it."}
+    if reasoning is not None:
+        assistant["reasoning_content"] = reasoning
+
+    return render(
+        [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Weather?"},
+            assistant,
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        tools=tools,
+        reasoning_effort="high",
+    )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("reasoning", ["", None])
+def test_deepseek_v41_no_empty_thinking_block_for_reasoningless_turn(reasoning):
+    """An assistant turn without reasoning is encoded chat-style.
+
+    Declaring tools disables `drop_thinking`, so every prior assistant turn keeps its
+    thinking block. When the client did not send reasoning back for a turn there is
+    nothing to put in that block, and emitting `<think></think>` produces a sequence
+    that appears in none of the reference encoding's expected outputs.
+    """
+    prompt = _thinking_prompt_with_reasoning(reasoning)
+
+    assert "<think></think>" not in prompt
+    assert "<｜Assistant｜></think>On it." in prompt
+    # The generation prompt must still open a real thinking block.
+    assert prompt.endswith("<｜Assistant｜><think>")
+
+
+@pytest.mark.skip_global_cleanup
+def test_deepseek_v41_keeps_thinking_block_when_reasoning_present():
+    """Turns that do carry reasoning are unchanged."""
+    prompt = _thinking_prompt_with_reasoning("Let me check the forecast.")
+
+    assert "<｜Assistant｜><think>Let me check the forecast.</think>On it." in prompt
+    assert "<think></think>" not in prompt
+    assert prompt.endswith("<｜Assistant｜><think>")

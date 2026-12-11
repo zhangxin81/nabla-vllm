@@ -24,6 +24,40 @@ slot capacities. Prefix-checkpoint retention decides which token positions can
 be resumed; it does not set the physical page width. See
 [specialized hybrid-cache management](../design/specialized_hybrid_cache.md).
 
+## Qwen3.8-Flash-Next KV cache block size
+
+Qwen3.8-Flash-Next packs the KV and indexer pages of every QSA layer into one
+block row. The attention block size is set so that this row holds one GDN cycle
+(three GDN states) per QSA layer, which lets a GDN layer group fill its blocks.
+With MTP speculative decoding and FP8 KV at TP4 the block size is 336 tokens;
+sizing the row against a single QSA layer gave 1664. A larger `--block-size` is
+kept.
+
+The smaller block lowers what each request reserves. On four H100s at TP4 with
+MTP `num_speculative_tokens` 4, FP8 KV and prefix caching off, a request with a
+1K context reserves 168 MiB instead of 261 MiB, and the server reports 23.8%
+more KV tokens (`GPU KV cache size` 2,814,651 instead of 2,272,980).
+
+The gain depends on what limits the number of running requests:
+
+- **KV cache capacity.** With 256 concurrent 1K-input requests, 256 concurrent
+  4K-input requests and 128 requests producing 8K outputs, output throughput
+  rose 20.5%, 9.0% and 8.3% in one round, because more requests ran at once
+  (127 to 196, 117 to 175 and 127 to 128).
+- **`--max-num-seqs` below that capacity.** With 64 concurrent requests, output
+  throughput was −1.2% to +5.2% (mean of three server processes per block size)
+  and the forward step takes the same time, so the block size does not help
+  here.
+
+To use the earlier block size:
+
+```bash
+vllm serve /path/to/Qwen3.8-Flash-Next-FP8 --block-size 1664
+```
+
+These numbers were measured on H100 TP4 without expert parallelism. Prefix
+caching, P/D disaggregation and H20 were not measured with the 336-token block.
+
 ## Optimization Levels
 
 ### H100 UE8M0 MoE activation

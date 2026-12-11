@@ -136,6 +136,18 @@ EPv2 limitations:
 - Install a MoRI build that ships `mori.ops.dispatch_combine_v2`. On NICs that limit a registered memory region to 2 GiB, the window registration fails once the dispatch arena outgrows that limit (DeepSeek-V4-Pro at EP8 already does at the default 16k batched tokens).
 - Older MoRI builds leave a stale HIP error behind when the fabric-handle probe fails (e.g. on a single MI355X node), and the next PyTorch allocation raises `operation not supported`.
 
+### Block-FP8 MoE backend on Hopper
+
+With a block-FP8 checkpoint and `--moe-backend auto`, Hopper (SM90) selects
+Triton for tensor-parallel experts and FlashInfer CUTLASS for expert-parallel
+experts. One measured shape is the exception: Qwen3.8-Flash-Next at TP4+EP4
+(512 experts, intermediate size 640 per rank, hidden size 2560, top-10) also
+selects Triton with EP. On one H100 node, Triton took 6.5–14.7% less time per
+forward step from 5 to 8192 tokens, and serving throughput rose 3.7–13.8% in
+four closed-loop cells. Other EP sizes of this model keep FlashInfer CUTLASS
+because they were not measured. The startup log line for the MoE layers names
+the selected backend.
+
 ### FlashInfer MegaMoE on SM107
 
 `--moe-backend flashinfer_moe_ep_cutedsl --enable-expert-parallel` runs FlashInfer's CuTeDSL MegaMoE on SM107 (compute capability 10.7, NVIDIA Rubin) GPUs for NVFP4 and MXFP4 expert checkpoints. MXFP4 weights are used as stored and run with MXFP8 activations, whatever activation scheme the checkpoint declares. ModelOpt NVFP4 and the MXFP4 experts of DeepSeek-V4.1 are validated; other checkpoints, for example compressed-tensors, have not yet been tested on SM107. It is never selected automatically.

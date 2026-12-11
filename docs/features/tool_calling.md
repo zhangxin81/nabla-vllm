@@ -537,6 +537,10 @@ Supported models:
 
 Flags: `--tool-call-parser qwen3_xml`
 
+A `</parameter>` inside an argument value (an XML config, code that prints the tag) stays part of the value.
+Only a `</parameter>` followed by the next `<parameter=`, `</function>` or `</tool_call>` closes the value.
+A literal `<parameter=` inside a value still starts a new argument.
+
 ### MiMo-V2.6 Models (`mimo`)
 
 Supported models:
