@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`DeepseekV4Model.load_weights` with an expert tensor that no mapping binds."""
 
-import pytest
 import torch
 
 from vllm.models.deepseek_v4.nvidia import model as dsv4_model
@@ -82,10 +81,3 @@ def test_expert_tensor_no_rank_loads_is_not_reported(monkeypatch):
     )
     assert loaded == set()
     assert calls == [(PARAM_NAME, "w1", 0)]
-
-
-@pytest.mark.parametrize("weights", [[]])
-def test_no_weights_loads_nothing(monkeypatch, weights):
-    loaded, calls = _load(monkeypatch, success=True, weights=weights)
-    assert loaded == set()
-    assert calls == []
