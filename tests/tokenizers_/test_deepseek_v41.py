@@ -19,10 +19,12 @@ from tests.tokenizers_.test_deepseek_v4 import (
     _long_clean_messages,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import BaseMultiModalItemTracker
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer
 from vllm.renderers.params import ChatParams
 from vllm.renderers.registry import RENDERER_REGISTRY
+from vllm.tokenizers import deepseek_v41
 from vllm.tokenizers.deepseek_v41 import (
     _compile_added_tokens_pattern,
     get_deepseek_v41_tokenizer,
@@ -355,6 +357,28 @@ def test_tool_references_list_deferred_tools_like_deepseek_recipe():
     expected = (FIXTURES / "deepseek_v41" / "tool_search_references.txt").read_text()
     messages = tool_search_messages("get_weather", "get_time")
     assert render(messages, tools=TOOL_SEARCH_TOOLS, thinking=False) == expected
+
+
+def test_referenced_tool_schemas_are_bounded_across_turns(monkeypatch):
+    # Every turn that references a tool lists its schema again; the budget
+    # counts each copy.
+    turn = tool_search_messages("get_weather")
+    messages = turn[:-1] + turn[1:]
+    schema_json = json.dumps(TOOL_SEARCH_TOOLS[1]["function"], ensure_ascii=False)
+    total_bytes = 2 * len(schema_json.encode())
+
+    monkeypatch.setattr(deepseek_v41, "_MAX_REFERENCED_TOOL_SCHEMA_BYTES", total_bytes)
+    prompt = render(messages, tools=TOOL_SEARCH_TOOLS, thinking=False)
+    assert prompt.count(f"### Updated Tool Schemas\n\n{schema_json}") == 2
+
+    monkeypatch.setattr(
+        deepseek_v41, "_MAX_REFERENCED_TOOL_SCHEMA_BYTES", total_bytes - 1
+    )
+    with pytest.raises(
+        VLLMValidationError, match="Referenced tool schemas exceed"
+    ) as exc_info:
+        render(messages, tools=TOOL_SEARCH_TOOLS, thinking=False)
+    assert exc_info.value.parameter == "messages"
 
 
 @pytest.mark.parametrize(

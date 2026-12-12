@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from vllm.entrypoints.launchers import launcher
+from vllm.v1.engine.exceptions import EngineDeadError
 
 
 def _make_fake_engine(
@@ -43,6 +44,32 @@ def test_terminate_if_errored_marks_server_engine_errored(monkeypatch):
 
     assert server.should_exit is True
     assert server.engine_errored is True
+
+
+def test_terminate_if_errored_marks_server_from_a_request_error(monkeypatch):
+    # A request handler can catch the engine's death before `errored` flips.
+    monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", False)
+    server = SimpleNamespace(should_exit=False, engine_errored=False)
+    engine = _make_fake_engine(errored=False, is_running=True)
+
+    launcher.terminate_if_errored(server, engine, error=EngineDeadError())
+
+    assert server.should_exit is True
+    assert server.engine_errored is True
+
+
+def test_terminate_if_errored_ignores_engine_state_after_sigterm(monkeypatch):
+    monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", False)
+    server = SimpleNamespace(
+        should_exit=False, engine_errored=False, shutdown_requested=True
+    )
+    engine = _make_fake_engine(errored=True, is_running=False)
+
+    launcher.terminate_if_errored(server, engine)
+    launcher.terminate_if_errored(server, engine, error=EngineDeadError())
+
+    assert server.should_exit is False
+    assert server.engine_errored is False
 
 
 def test_terminate_if_errored_respects_keep_alive(monkeypatch):
@@ -174,8 +201,50 @@ def test_serve_http_exits_zero_when_watchdog_ticks_during_sigterm(monkeypatch):
         app = SimpleNamespace(routes=[], state=SimpleNamespace(engine_client=engine))
 
         shutdown_coro = await launcher.serve_http(app, sock=None, port=8000)
-        assert server.engine_errored is True
+        assert server.engine_errored is False
         await shutdown_coro
+
+    asyncio.run(_run())
+
+
+def test_serve_http_exits_nonzero_when_sigterm_follows_engine_death(monkeypatch):
+    async def _run():
+        monkeypatch.setattr(launcher.envs, "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", False)
+        config = SimpleNamespace(load=MagicMock())
+        engine = _make_fake_engine(errored=True, is_running=False)
+        registered_handlers = {}
+
+        def _capture_signal_handler(sig, handler):
+            registered_handlers[sig] = handler
+
+        async def _fake_serve(sockets=None):
+            # The engine dies and the watchdog marks the server; a failed
+            # health check then makes the orchestrator send SIGTERM.
+            launcher.terminate_if_errored(server, engine)
+            registered_handlers[signal.SIGTERM]()
+            await asyncio.sleep(10)
+
+        server = SimpleNamespace(
+            should_exit=False,
+            engine_errored=False,
+            serve=_fake_serve,
+            shutdown=AsyncMock(),
+        )
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+        monkeypatch.setattr(
+            launcher.uvicorn, "Config", lambda *_args, **_kwargs: config
+        )
+        monkeypatch.setattr(
+            launcher, "NoSignalServer", lambda _config, **_kwargs: server
+        )
+        monkeypatch.setattr(launcher, "watchdog_loop", AsyncMock())
+        app = SimpleNamespace(routes=[], state=SimpleNamespace(engine_client=engine))
+
+        shutdown_coro = await launcher.serve_http(app, sock=None, port=8000)
+        with pytest.raises(SystemExit) as exc_info:
+            await shutdown_coro
+        assert exc_info.value.code == 1
 
     asyncio.run(_run())
 
