@@ -1049,8 +1049,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
-        if any(tool["function"]["name"] == function_name for tool in tools):
-            return data
+        for tool in tools:
+            # Not every tool entry carries a top-level `function` key (an
+            # MCP-style flat tool or an empty object); such an entry simply
+            # does not match the requested name.
+            fn = tool.get("function") if isinstance(tool, dict) else None
+            if isinstance(fn, dict) and fn.get("name") == function_name:
+                return data
         raise VLLMValidationError(
             f"The tool `{function_name}` specified in `tool_choice` does not"
             " match any of the specified `tools`",
@@ -1230,6 +1235,15 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             raise VLLMValidationError(
                 "when using `logprob_token_ids`, `logprobs` must be set to true.",
                 parameter="logprob_token_ids",
+            )
+        template_kwargs = data.get("chat_template_kwargs")
+        if (
+            isinstance(template_kwargs, dict)
+            and template_kwargs.get("tools") is not None
+        ):
+            raise VLLMValidationError(
+                "Batch chat completions do not support tools.",
+                parameter="chat_template_kwargs.tools",
             )
         kv_transfer_params = data.get("kv_transfer_params")
         if (

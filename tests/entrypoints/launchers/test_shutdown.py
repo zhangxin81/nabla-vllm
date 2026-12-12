@@ -21,6 +21,23 @@ from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = "vllm-project/tiny-random-LlamaForCausalLM"
 
+
+@pytest.fixture(scope="session", autouse=True)
+def _tiny_model(tmp_path_factory):
+    """Nabla serves only its own architectures: serve a tiny Qwen4Exp model with
+    dummy weights in place of the upstream test model."""
+    global MODEL_NAME
+    from tests.utils import write_tiny_qwen4exp_model
+
+    MODEL_NAME = write_tiny_qwen4exp_model(
+        str(tmp_path_factory.mktemp("shutdown-model"))
+    )
+
+
+def _dummy_weights(server_args: list[str]) -> list[str]:
+    return ["--load-format", "dummy", *server_args]
+
+
 # GPU initialization might take take longer
 _SERVER_STARTUP_TIMEOUT = 120
 _PROCESS_EXIT_TIMEOUT = 15
@@ -93,6 +110,8 @@ async def _concurrent_request_loop(
     state: ShutdownState,
     sigterm_sent: asyncio.Event | None = None,
     concurrency: int = 10,
+    max_tokens: int = 200,
+    extra_body: dict | None = None,
 ):
     """Run multiple concurrent requests to keep the server busy."""
 
@@ -103,7 +122,8 @@ async def _concurrent_request_loop(
                 response = await client.completions.create(
                     model=MODEL_NAME,
                     prompt="Write a story: ",
-                    max_tokens=200,
+                    max_tokens=max_tokens,
+                    extra_body=extra_body,
                 )
                 if sigterm_sent is not None and sigterm_sent.is_set():
                     state.requests_after_sigterm += 1
@@ -193,6 +213,8 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
                 "vllm.entrypoints.launchers.api_server.entry",
                 "--model",
                 MODEL_NAME,
+                "--load-format",
+                "dummy",
                 "--dtype",
                 "bfloat16",
                 "--max-model-len",
@@ -273,7 +295,7 @@ async def test_wait_timeout_completes_requests():
         str(shutdown_timeout),
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, _dummy_weights(server_args)) as remote_server:
         client = remote_server.get_async_client()
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)
@@ -339,7 +361,7 @@ async def test_abort_timeout_exits_within_cleanup_grace(
         "0",
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, _dummy_weights(server_args)) as remote_server:
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)
 
@@ -377,13 +399,13 @@ async def test_abort_timeout_exits_within_cleanup_grace(
 
 @pytest.mark.asyncio
 async def test_wait_timeout_with_short_duration():
-    """Verify server exits cleanly with a short wait timeout."""
+    """Verify server exits cleanly when the wait timeout expires mid-request."""
     wait_timeout = 3
     server_args = [
         "--dtype",
         "bfloat16",
         "--max-model-len",
-        "256",
+        "8192",
         "--enforce-eager",
         "--gpu-memory-utilization",
         "0.05",
@@ -393,14 +415,22 @@ async def test_wait_timeout_with_short_duration():
         str(wait_timeout),
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, _dummy_weights(server_args)) as remote_server:
         client = remote_server.get_async_client()
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)
 
         state = ShutdownState()
+        # Requests long enough that the drain always times out with them in
+        # flight, so the server has to fail them to exit.
         request_task = asyncio.create_task(
-            _concurrent_request_loop(client, state, concurrency=3)
+            _concurrent_request_loop(
+                client,
+                state,
+                concurrency=3,
+                max_tokens=8000,
+                extra_body={"ignore_eos": True},
+            )
         )
 
         await asyncio.sleep(0.5)
@@ -452,7 +482,7 @@ async def test_abort_timeout_fails_inflight_requests():
         "0",
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, _dummy_weights(server_args)) as remote_server:
         client = remote_server.get_async_client(timeout=_ABORT_CLIENT_TIMEOUT)
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)
@@ -528,7 +558,7 @@ async def test_request_rejection_during_shutdown():
         str(shutdown_timeout),
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(MODEL_NAME, _dummy_weights(server_args)) as remote_server:
         client = remote_server.get_async_client()
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)
@@ -580,7 +610,9 @@ async def test_multi_api_server_shutdown():
         "2",
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, server_args, auto_port=True) as remote_server:
+    with RemoteOpenAIServer(
+        MODEL_NAME, _dummy_weights(server_args), auto_port=True
+    ) as remote_server:
         client = remote_server.get_async_client()
         proc = remote_server.proc
         child_pids = _get_child_pids(proc.pid)

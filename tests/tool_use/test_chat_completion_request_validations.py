@@ -230,3 +230,34 @@ def test_multiple_structured_outputs_rejected():
                 },
             }
         )
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        # MCP-style flat tool with no top-level "function" key.
+        {"type": "mcp", "name": "get_weather"},
+        # Empty tool object.
+        {},
+        # "function" present but not a dict.
+        {"type": "function", "function": None},
+    ],
+)
+def test_named_tool_choice_with_tool_missing_function_raises_clean_error(tool):
+    # A named tool_choice combined with a tool entry that lacks the expected
+    # `{"function": {"name": ...}}` structure must surface as a clean
+    # validation error, not a KeyError (which would become a 500).
+    with pytest.raises(
+        VLLMValidationError, match="does not match any of the specified `tools`"
+    ):
+        ChatCompletionRequest.model_validate(
+            _request_payload([tool], NAMED_TOOL_CHOICE)
+        )
+
+
+def test_named_tool_choice_with_matching_valid_tool_validates():
+    request = ChatCompletionRequest.model_validate(
+        _request_payload([SAMPLE_TOOL], NAMED_TOOL_CHOICE)
+    )
+    assert isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+    assert request.tool_choice.function.name == "get_weather"

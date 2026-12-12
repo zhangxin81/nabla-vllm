@@ -1158,6 +1158,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         and loaded_weight.dtype == torch.float8_e8m0fnu
                     ):
                         loaded_weight = loaded_weight.view(torch.uint8)
+                    success = False
                     for mapping in expert_mapping:
                         param_name, weight_name, expert_id, expert_shard_id = mapping
                         if weight_name not in name:
@@ -1183,6 +1184,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         if success:
                             name = name_mapped
                             break
+                    if not success:
+                        # No mapping bound `name_mapped`; the tensor is not ours.
+                        continue
                     loaded_params.add(name_mapped)
                     continue
                 else:

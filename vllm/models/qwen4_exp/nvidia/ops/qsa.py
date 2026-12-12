@@ -161,7 +161,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         columns = tile * BLOCK_N + column_offsets
         selected_token = tl.load(
             indices_ptr + row * stride_indices_row + columns,
-            mask=columns < TOPK,
+            mask=columns < tl.minimum(valid_count, TOPK),
             other=-1,
         )
         safe_token = tl.maximum(selected_token, 0)
