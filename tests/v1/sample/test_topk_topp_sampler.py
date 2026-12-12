@@ -11,7 +11,6 @@ from tests.utils import large_gpu_mark
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.triton_utils import HAS_TRITON
 from vllm.v1.sample.ops.topk_topp_sampler import (
-    TopKTopPRoute,
     apply_top_k_top_p,
     apply_top_k_top_p_cpu,
     apply_top_k_top_p_pytorch,
@@ -887,6 +886,11 @@ class TestTritonTopkTopp:
             ("neginf", 8, 131072, None, 0.9),
             ("normal", 3, 65537, "mixed", "mixed"),
             ("normal", 5, 1000, 50, 0.9),
+            ("cold", 8, 131072, 1000, None),
+            ("cold", 8, 131072, 1000, 0.95),
+            ("cold", 8, 131072, 50000, 0.999),
+            ("cold", 4, 131072, None, 0.9),
+            ("cold", 4, 131072, "mixed", "mixed"),
         ],
     )
     def test_exact_selection(self, kind, batch, vocab, k, p):
@@ -951,6 +955,25 @@ class TestTritonTopkTopp:
             t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
         )
         _assert_exact_filter(source, actual, k, None)
+
+    @pytest.mark.parametrize("p", [None, 0.95])
+    def test_exact_nan_in_a_wide_row(self, p):
+        """NaN orders as -inf in a row that spans about 270 nats, whose top-k cut
+        lies far below the max."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 32000
+        source = torch.randn(8, vocab, generator=self.generator) * 40
+        source[:, ::640] = float("nan")
+        source[2, :] = float("nan")
+        k = torch.tensor([257, 1000, 257, 5000, 20000, vocab, 1000, 257])
+        k = k.to(torch.int32)
+        p_rows = None if p is None else torch.full((8,), p)
+        actual = apply_top_k_top_p_triton(source.clone(), k, p_rows)
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k, p_rows)
 
     @pytest.mark.parametrize("k_none", [False, True])
     def test_exact_nan_with_top_p_only(self, k_none):
@@ -1104,12 +1127,13 @@ class TestTritonTopkTopp:
         actual = apply_top_k_top_p_triton(source.clone(), k, p)
         _assert_exact_filter(source, actual, k, p)
 
-    @pytest.mark.parametrize("kind", ["grammar", "bias", "huge"])
+    @pytest.mark.parametrize("kind", ["grammar", "bias", "huge", "cold"])
     def test_large_k_is_cut_by_all_programs(self, kind: str):
-        """Top-k above 256 with fewer finite logits than k (grammar masks) or the k-th
-        logit far below the max (a biased or forced token) is cut by the histogram
-        rounds of all programs. It used to fall back to one program's radix select
-        per row, 10x to 50x slower."""
+        """Top-k above 256 with fewer finite logits than k (grammar masks), the k-th
+        logit far below the max (a biased or forced token) or a row that spans about
+        270 nats (a low temperature) is cut by the histogram rounds of all programs.
+        It used to fall back to one program's radix select per row, 10x to 50x
+        slower."""
         from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
 
         batch, vocab = 64, 151936
@@ -1145,62 +1169,6 @@ class TestTritonTopkTopp:
         actual = apply_top_k_top_p(source.clone(), k, torch.full((4,), 0.9))
         assert torch.equal(actual, source)
 
-    def test_qrita_route(self, monkeypatch: pytest.MonkeyPatch):
-        """The QRITA route sends the top-k to the Qrita kernel, without its split
-        top-p pipeline, and the top-p to the exact kernel; the mask matches the
-        PyTorch reference and replays in a graph."""
-        import vllm.v1.sample.ops.topk_topp_sampler as ts
-
-        calls = []
-        real_qrita = ts.topk_topp_qrita.apply_top_k_top_p_triton
-        real_exact = ts.topk_topp_triton.apply_top_k_top_p_triton
-
-        def spy_qrita(logits, k, p, **kwargs):
-            calls.append(("qrita", k is not None, p is not None, kwargs))
-            return real_qrita(logits, k, p, **kwargs)
-
-        def spy_exact(logits, k, p):
-            calls.append(("exact", k is not None, p is not None))
-            return real_exact(logits, k, p)
-
-        monkeypatch.setattr(ts.topk_topp_qrita, "apply_top_k_top_p_triton", spy_qrita)
-        monkeypatch.setattr(ts.topk_topp_triton, "apply_top_k_top_p_triton", spy_exact)
-        batch, vocab = 256, 32000
-        source = torch.randn(batch, vocab, generator=self.generator)
-        k = torch.full((batch,), 1000, dtype=torch.int32)
-        k[0] = vocab  # a row without a top-k
-        p = torch.ones(batch)
-        p[1::2] = 0.9  # the rows with a top-p
-        for top_p, expected in (
-            (None, [("qrita", True, False, {"has_topp_only_rows": False})]),
-            (
-                p,
-                [
-                    ("qrita", True, False, {"has_topp_only_rows": False}),
-                    ("exact", False, True),
-                ],
-            ),
-        ):
-            calls.clear()
-            actual = apply_top_k_top_p(source.clone(), k, top_p, TopKTopPRoute.QRITA)
-            assert calls == expected
-            reference = apply_top_k_top_p_pytorch(source.clone(), k, top_p)
-            assert torch.equal(actual == float("-inf"), reference == float("-inf"))
-
-            logits = source.clone()
-            apply_top_k_top_p(logits, k, top_p, TopKTopPRoute.QRITA)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                apply_top_k_top_p(logits, k, top_p, TopKTopPRoute.QRITA)
-            for _ in range(3):
-                fresh = torch.randn(batch, vocab, generator=self.generator)
-                expected = apply_top_k_top_p(
-                    fresh.clone(), k, top_p, TopKTopPRoute.QRITA
-                )
-                logits.copy_(fresh)
-                graph.replay()
-                assert torch.equal(logits, expected)
-
     @pytest.mark.parametrize("max_vocab,kernel_calls", [(1 << 20, 1), (1000, 0)])
     def test_sampler_dispatch(
         self, max_vocab: int, kernel_calls: int, monkeypatch: pytest.MonkeyPatch
@@ -1225,110 +1193,6 @@ class TestTritonTopkTopp:
         _assert_exact_filter(source, actual, k, None)
 
 
-@pytest.mark.parametrize(
-    ("top_k", "top_p", "temperature", "measured", "expected"),
-    [
-        # A row with a top-k above 256, below the vocab size, and a temperature
-        # above 0 and below 0.2.
-        (
-            np.full(224, 1000),
-            np.ones(224),
-            np.full(224, 0.1),
-            True,
-            TopKTopPRoute.QRITA,
-        ),
-        (
-            np.full(224, 257),
-            np.ones(224),
-            np.full(224, 0.19),
-            True,
-            TopKTopPRoute.QRITA,
-        ),
-        # With or without a top-p on any row.
-        (
-            np.full(224, 1000),
-            np.full(224, 0.95),
-            np.full(224, 0.1),
-            True,
-            TopKTopPRoute.QRITA,
-        ),
-        (
-            np.r_[np.full(223, 20), 1000],
-            np.r_[np.full(223, 0.95), 1.0],
-            np.r_[np.full(223, 0.7), 0.1],
-            True,
-            TopKTopPRoute.QRITA,
-        ),
-        # A top-k of at most 256, or none (the vocab size).
-        (
-            np.full(224, 256),
-            np.ones(224),
-            np.full(224, 0.1),
-            True,
-            TopKTopPRoute.EXACT,
-        ),
-        (
-            np.full(224, 151936),
-            np.ones(224),
-            np.full(224, 0.1),
-            True,
-            TopKTopPRoute.EXACT,
-        ),
-        # A temperature of 0.2 or more, or 0 (greedy: the logits are not scaled).
-        (
-            np.full(224, 1000),
-            np.ones(224),
-            np.full(224, 0.2),
-            True,
-            TopKTopPRoute.EXACT,
-        ),
-        (
-            np.full(224, 1000),
-            np.ones(224),
-            np.full(224, 1.0),
-            True,
-            TopKTopPRoute.EXACT,
-        ),
-        (
-            np.full(224, 1000),
-            np.ones(224),
-            np.zeros(224),
-            True,
-            TopKTopPRoute.EXACT,
-        ),
-        # The top-k and the temperature have to be on the same row.
-        (np.r_[1000, 20], np.ones(2), np.r_[0.7, 0.1], True, TopKTopPRoute.EXACT),
-        # A GPU the two kernels were not compared on.
-        (
-            np.full(224, 1000),
-            np.ones(224),
-            np.full(224, 0.1),
-            False,
-            TopKTopPRoute.EXACT,
-        ),
-    ],
-)
-def test_route_top_k_top_p(
-    top_k: np.ndarray,
-    top_p: np.ndarray,
-    temperature: np.ndarray,
-    measured: bool,
-    expected: TopKTopPRoute,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """The Qrita kernel is chosen on a GPU where it was measured, for a batch
-    where a row has a top-k of at least 257, below the vocab size, and a
-    temperature above 0 and below 0.2."""
-    from vllm.v1.sample.ops import topk_topp_sampler
-
-    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: measured)
-    vocab_size = 151936
-    assert (
-        topk_topp_sampler.route_top_k_top_p(top_k, top_p, temperature, vocab_size)
-        is expected
-    )
-
-
 def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Tensor:
     if kind == "zipf":
         base = -1.1 * torch.arange(1, vocab + 1, dtype=torch.float32).log()
@@ -1342,6 +1206,8 @@ def _make_logits(kind: str, batch: int, vocab: int, gen: Generator) -> torch.Ten
         logits[:, 0] = 1e9
     if kind == "bias":  # logit_bias of +100: the k-th logit far below the max
         logits[:, 0] += 100
+    if kind == "cold":  # a temperature of 0.025: each row spans about 270 nats
+        logits *= 40.0
     if kind == "grammar":  # structured output: 50 to 257 allowed tokens per row
         allowed = torch.randint(50, 258, (batch, 1), generator=gen)
         rank = torch.rand(batch, vocab, generator=gen).argsort(-1).argsort(-1)
@@ -1669,7 +1535,6 @@ class TestFlashInferDistributionMatch:
         )
 
     def _chi2_check(self, empirical, expected, chisquare_fn, *, label):
-        import numpy as np
 
         # Hard check: the sampler must never produce a token outside the
         # expected support (zero theoretical probability).

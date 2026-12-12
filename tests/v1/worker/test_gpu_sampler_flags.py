@@ -15,7 +15,6 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("CUDA or XPU required for sampler flag tests", allow_module_level=True)
 
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPRoute
 from vllm.v1.worker.gpu.sample.logits_processor import (
     LogitsContext,
     LogitsProcessor,
@@ -33,22 +32,19 @@ class MockReasoningConfig:
     natural_reasoning_end_token_ids = [91]
 
 
-def _make_sampler(
-    custom_logits_processors: Sequence[LogitsProcessor] = (),
-    vocab_size: int = VOCAB_SIZE,
-) -> Sampler:
+def _make_sampler(custom_logits_processors: Sequence[LogitsProcessor] = ()) -> Sampler:
     req_states = RequestState(
         max_num_reqs=4,
         max_model_len=64,
         max_num_batched_tokens=16,
         num_speculative_steps=1,
-        vocab_size=vocab_size,
+        vocab_size=VOCAB_SIZE,
         device=DEVICE,
     )
     return Sampler(
         vllm_config=SimpleNamespace(reasoning_config=MockReasoningConfig()),
         max_num_reqs=4,
-        vocab_size=vocab_size,
+        vocab_size=VOCAB_SIZE,
         device=DEVICE,
         req_states=req_states,
         custom_logits_processors=custom_logits_processors,
@@ -88,109 +84,6 @@ def test_logits_processing_cache_matches_request_features(
     assert sampler.may_mask_logits[3] == may_mask
 
 
-@pytest.mark.parametrize(
-    ("params", "expected"),
-    [
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.1)] * 3,
-            TopKTopPRoute.QRITA,
-            id="large-k-cold",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.1), SamplingParams(top_k=20)],
-            TopKTopPRoute.QRITA,
-            id="one-such-row",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.1, top_p=0.9)],
-            TopKTopPRoute.QRITA,
-            id="top-p",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.25)],
-            TopKTopPRoute.EXACT,
-            id="temperature-0.25",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.7)],
-            TopKTopPRoute.EXACT,
-            id="temperature-0.7",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000)], TopKTopPRoute.EXACT, id="temperature-1"
-        ),
-        pytest.param(
-            [SamplingParams(top_k=1000, temperature=0.0)],
-            TopKTopPRoute.EXACT,
-            id="greedy",
-        ),
-        pytest.param(
-            [SamplingParams(top_k=256, temperature=0.1)],
-            TopKTopPRoute.EXACT,
-            id="top-k-256",
-        ),
-        pytest.param(
-            [
-                SamplingParams(top_k=1000, temperature=0.7),
-                SamplingParams(top_k=20, temperature=0.1),
-            ],
-            TopKTopPRoute.EXACT,
-            id="top-k-and-temperature-on-different-rows",
-        ),
-    ],
-)
-def test_qrita_route_from_sampling_params(
-    params: list[SamplingParams],
-    expected: TopKTopPRoute,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """The Qrita kernel is chosen for a batch where a request has a top-k above
-    256 and a temperature above 0 and below the crossover of its vocab (0.2 for
-    the vocab of this test, which was not measured)."""
-    from vllm.v1.sample.ops import topk_topp_sampler
-
-    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: True)
-    sampler = _make_sampler(vocab_size=32000)
-    for req_idx, sampling_params in enumerate(params):
-        sampler.add_request(req_idx, sampling_params)
-    states = sampler.sampling_states
-    states.apply_staged_writes()
-
-    idx_np = np.arange(len(params), dtype=np.int32)
-    idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
-    assert states.get_top_k_top_p(idx_gpu, idx_np)[2] is expected
-
-
-@pytest.mark.parametrize(
-    ("temperature", "expected"),
-    [
-        pytest.param(0.12, TopKTopPRoute.QRITA, id="below-measured-crossover"),
-        pytest.param(0.14, TopKTopPRoute.EXACT, id="above-measured-crossover"),
-        pytest.param(0.19, TopKTopPRoute.EXACT, id="below-unmeasured-margin"),
-    ],
-)
-def test_qrita_route_uses_the_crossover_measured_for_the_vocab(
-    temperature: float,
-    expected: TopKTopPRoute,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """A vocab whose logits were measured uses its own crossover temperature: on the
-    real logits of vocab 248320 the exact kernel is the faster one from 0.135 on."""
-    from vllm.v1.sample.ops import topk_topp_sampler
-
-    monkeypatch.setattr(topk_topp_sampler, "_route_measured", lambda: True)
-    sampler = _make_sampler(vocab_size=248320)
-    sampler.add_request(
-        0, sampling_params=SamplingParams(top_k=1000, temperature=temperature)
-    )
-    states = sampler.sampling_states
-    states.apply_staged_writes()
-
-    idx_np = np.arange(1, dtype=np.int32)
-    idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
-    assert states.get_top_k_top_p(idx_gpu, idx_np)[2] is expected
-
-
 def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     sampler = _make_sampler()
     sampler.add_request(3, SamplingParams.for_sampler_warmup())
@@ -220,6 +113,30 @@ def test_custom_processor_add_request_gates_pipeline_flag(admitted: bool):
     sampler.add_request(3, SamplingParams())
 
     assert sampler.needs_logits_processing[3] == admitted
+
+
+def test_has_topp_only_rows():
+    """A row is top-p-only when it has top-p and no effective top-k; top_k
+    of 0 (the default) or at least the logits width disables top-k."""
+    sampler = _make_sampler()
+    sampler.add_request(0, SamplingParams(top_k=10, top_p=0.9))
+    sampler.add_request(1, SamplingParams(top_k=10))
+    sampler.add_request(2, SamplingParams(top_p=0.9))
+    sampler.add_request(3, SamplingParams(top_k=VOCAB_SIZE + 1, top_p=0.9))
+    states = sampler.sampling_states
+    states.apply_staged_writes()
+
+    def has_topp_only_rows(idx: list[int], vocab_size: int = VOCAB_SIZE) -> bool:
+        idx_np = np.array(idx, dtype=np.int32)
+        idx_gpu = torch.from_numpy(idx_np).to(DEVICE)
+        return states.get_top_k_top_p(idx_gpu, idx_np, vocab_size)[2]
+
+    assert not has_topp_only_rows([0, 1])
+    assert has_topp_only_rows([0, 2])
+    assert has_topp_only_rows([3])
+    # The kernel compares top_k against the logits width, so a top_k at or
+    # above a narrower logits width counts as no top-k.
+    assert has_topp_only_rows([0], vocab_size=10)
 
 
 def test_logits_processing_cache_only_checks_active_requests():
