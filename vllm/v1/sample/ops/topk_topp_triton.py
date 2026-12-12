@@ -686,6 +686,7 @@ def _select_row(
                 row_low,
                 0.0,
                 BINS,
+                BIN_SCALE,
             )
             slot = tl.atomic_add(sync_ptr + 2, 1, sem="relaxed", scope="gpu")
             tl.store(queue_ptr + slot, row)
@@ -726,6 +727,7 @@ def _first_span(
     row_low,
     flag,
     BINS: tl.constexpr,
+    BIN_SCALE: tl.constexpr,
 ):
     """Queue the row for a histogram round over all its finite logits. A row whose
     logits span more than the 16 nats the default bins cover gets its whole range
@@ -1419,6 +1421,7 @@ def _resolve_row(
                     tl.load(stats_row + 2, volatile=True).to(tl.float32),
                     P_AFTER_K * 1.0,
                     BINS,
+                    BIN_SCALE,
                 )
                 tl.store(state_row, HIST_C)
     else:

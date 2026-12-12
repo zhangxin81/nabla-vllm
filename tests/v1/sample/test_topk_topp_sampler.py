@@ -153,6 +153,53 @@ def _triton_kernel_available() -> bool:
 TRITON_KERNEL_AVAILABLE = _triton_kernel_available()
 
 
+@pytest.mark.skipif(not HAS_TRITON, reason="requires Triton")
+def test_kernels_read_only_constexpr_globals():
+    """Triton's frontend refuses any other global read inside a kernel, so the kernel
+    fails to compile on every call, which no run of its output on a CPU reveals."""
+    import ast
+    import builtins
+    import types
+
+    import triton.language as tl
+    from triton.runtime.jit import JITFunction
+
+    from vllm.v1.sample.ops import topk_topp_triton as module
+
+    for kernel in vars(module).values():
+        if not isinstance(kernel, JITFunction):
+            continue
+        tree = kernel.parse()
+        bound = (
+            {
+                node.id
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            }
+            | {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+            | {
+                node.name
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+            }
+        )
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
+                continue
+            name = node.id
+            if name in bound or name in vars(builtins):
+                continue
+            value = kernel.fn.__globals__.get(name)
+            shared = isinstance(value, (tl.constexpr, JITFunction, types.ModuleType))
+            assert shared or (
+                isinstance(value, (tuple, list))
+                and all(isinstance(item, tl.constexpr) for item in value)
+            ), (
+                f"{kernel.fn.__name__} line {node.lineno} reads the global {name}, "
+                "which Triton's frontend rejects"
+            )
+
+
 @pytest.mark.skipif(
     not TRITON_KERNEL_AVAILABLE, reason="requires CUDA SM80+ or ROCm gfx942/gfx950"
 )
