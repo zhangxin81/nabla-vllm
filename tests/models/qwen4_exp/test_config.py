@@ -210,6 +210,8 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     model = object.__new__(import_module(mtp_module).Qwen4ExpMultiTokenPredictor)
     model.use_hc_sequence_parallel = use_sp
     model.use_sequence_parallel = False
+    model.hc_sp_min_tokens = 0
+    model.hc_sp_graph_tokens = 0
     torch.nn.Module.__init__(model)
     model.hc_count = 2
     model.hidden_size = 4

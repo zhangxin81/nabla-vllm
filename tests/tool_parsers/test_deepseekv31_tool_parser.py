@@ -81,3 +81,17 @@ def test_extract_tool_calls_with_multiline_arguments(parser, streaming):
     assert [call.function.name for call in tool_calls] == ["foo", "bar"]
     assert json.loads(tool_calls[0].function.arguments) == args
     assert json.loads(tool_calls[1].function.arguments) == {"y": 2}
+
+
+def test_unparsed_tool_call_is_content(parser):
+    model_output = (
+        "let me check the weather."
+        "<｜tool▁calls▁begin｜>function<｜tool▁sep｜>get_weather"
+        '{"city": "Tokyo"}'
+        "<｜tool▁calls▁end｜>"
+    )
+    result = parser.extract_tool_calls(model_output, None)
+
+    assert result.tools_called is False
+    assert result.tool_calls == []
+    assert result.content == model_output
