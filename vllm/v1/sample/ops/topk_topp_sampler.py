@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import enum
-import functools
 from typing import TYPE_CHECKING
 
-import numpy as np
 import torch
 
 from vllm import envs
@@ -17,81 +14,18 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops import topk_topp_qrita, topk_topp_triton
+    from vllm.v1.sample.ops import topk_topp_triton
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
 
-# The exact kernel keeps up to 256 logits per row through its levels and sends a larger
-# top-k to its histogram rounds, which take a slow path (6 to 10 ms per call on an H100)
-# when the k-th best logit of a row lies hundreds of nats below the row max, after the
-# temperature scaling. On 13 batches of real logits of the model measured (vocab 248320,
-# 90 to 465 rows) that slow path is on for 6 batches at a temperature of 0.13, for at
-# most 2 of them from 0.135 up to 0.1425, and for none at 0.145 and above. The Qrita
-# kernel takes 0.8 to 3.9 ms whatever the temperature. At 0.13 and below it has the
-# lower mean (2.0 ms against 3.4 ms) and maximum (3.8 ms against 10.2 ms); from 0.135
-# to 0.1425 the exact kernel has the lower mean and median (1.4 to 1.6 ms and 0.9 ms
-# against 2.0 ms and 1.9 ms) although its maximum is higher on the batches that take
-# the slow path; at 0.145 and above the exact kernel is 1.5 to 2.8 times faster than the
-# Qrita kernel on every batch. So a batch with a top-k above 256 takes the Qrita kernel
-# for its top-k below the crossover temperature measured for its vocab, and the exact
-# kernel for every other batch. A vocab that was not measured keeps the wider margin of
-# 0.2, which covers a row whose k-th logit lies up to about 50 nats below its max.
-QRITA_MIN_TOP_K = 257
-QRITA_MAX_TEMPERATURE = 0.2
-QRITA_MAX_TEMPERATURE_MEASURED = {248320: 0.132}
-
-
-class TopKTopPRoute(enum.IntEnum):
-    """The kernel calls that mask the top-k and top-p of a batch."""
-
-    EXACT = enum.auto()  # one call of the exact kernel
-    QRITA = (
-        enum.auto()
-    )  # the Qrita kernel for the top-k, then the exact kernel for a top-p
-
-
-@functools.lru_cache(maxsize=1)
-def _route_measured() -> bool:
-    """Whether this is a GPU the kernels were compared on: an SM90 GPU with 132
-    SMs (H100)."""
-    return (
-        current_platform.is_device_capability(90)
-        and current_platform.num_compute_units() == 132
-    )
-
-
-def route_top_k_top_p(
-    top_k: np.ndarray, top_p: np.ndarray, temperature: np.ndarray, vocab_size: int
-) -> TopKTopPRoute:
-    """The route for a batch with the per-row `top_k`, `top_p` and `temperature`
-    (one entry per row): QRITA when a row has a top-k above 256, below the vocab
-    size, and a temperature above 0 and below the crossover temperature of its
-    vocab (`QRITA_MAX_TEMPERATURE` for a vocab that was not measured), and EXACT
-    for every other batch."""
-    if not _route_measured():
-        return TopKTopPRoute.EXACT
-    max_temperature = QRITA_MAX_TEMPERATURE_MEASURED.get(
-        vocab_size, QRITA_MAX_TEMPERATURE
-    )
-    cold_large_k = (
-        (top_k >= QRITA_MIN_TOP_K)
-        & (top_k < vocab_size)
-        & (temperature > 0.0)
-        & (temperature < max_temperature)
-    )
-    if np.any(cold_large_k):
-        return TopKTopPRoute.QRITA
-    return TopKTopPRoute.EXACT
-
 
 def register_top_k_top_p_warmups() -> None:
     """Register every native accelerator sampling kernel used at runtime."""
     if HAS_TRITON:
         topk_topp_triton.register_warmups()
-        topk_topp_qrita._topk_topp.register_warmup()
 
 
 def maybe_reserve_topk_topp_workspace(
@@ -104,7 +38,6 @@ def maybe_reserve_topk_topp_workspace(
         return
     if not topk_topp_triton.is_supported(vocab_size):
         return
-    topk_topp_qrita.reserve_buffer(device, vocab_size)
     spec = vllm_config.speculative_config
     if spec is None:
         return
@@ -279,25 +212,12 @@ def apply_top_k_top_p(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
-    route: TopKTopPRoute = TopKTopPRoute.EXACT,
 ) -> torch.Tensor:
-    """Apply top-k and/or top-p masking to logits.
-
-    `route` must come from `route_top_k_top_p` for this batch.
-    """
+    """Apply top-k and/or top-p masking to logits."""
     if p is None and k is None:
         return logits
 
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
-        if route == TopKTopPRoute.QRITA and k is not None:
-            # The Qrita kernel is at times off the reference cut of a top-p, so it
-            # masks only the top-k; the exact kernel then masks the top-p.
-            logits = topk_topp_qrita.apply_top_k_top_p_triton(
-                logits, k, None, has_topp_only_rows=False
-            )
-            if p is None:
-                return logits
-            return topk_topp_triton.apply_top_k_top_p_triton(logits, None, p)
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
     if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
