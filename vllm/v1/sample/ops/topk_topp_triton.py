@@ -1595,6 +1595,7 @@ def _digit_histogram(
     for start in range(0, vocab, BLOCK):
         idx = start + offs
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        x = tl.where(x == x, x, -float("inf"))  # a NaN logit has no mass
         hi = _ordered(x)
         lo = 0xFFFFFFFF - idx.to(tl.int64)
         match = ((hi >> match_hi_shift) == prefix_hi) & (
@@ -1636,6 +1637,7 @@ def _bounded_mass(row_ptr, vocab, bound_hi, bound_lo, row_max, BLOCK: tl.constex
     for start in range(0, vocab, BLOCK):
         idx = start + offs
         x = tl.load(row_ptr + idx, mask=idx < vocab, other=-float("inf"))
+        x = tl.where(x == x, x, -float("inf"))  # a NaN logit has no mass
         keep = _at_least(_ordered(x), 0xFFFFFFFF - idx.to(tl.int64), bound_hi, bound_lo)
         total += tl.where(keep, tl.exp(x - row_max), 0.0).to(tl.float64)
     return tl.sum(total)
@@ -1721,7 +1723,9 @@ def _key(x, idx):
 
 @triton.jit
 def _ordered(x):
-    """Order-preserving uint32 of the logit, in an int64."""
+    """Order-preserving uint32 of the logit, in an int64. A NaN logit orders as
+    -inf: it is never kept."""
+    x = tl.where(x == x, x, -float("inf"))
     bits = tl.where(x == 0, 0.0, x).to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
     return tl.where(bits >= 0x80000000, 0xFFFFFFFF - bits, bits + 0x80000000)
 

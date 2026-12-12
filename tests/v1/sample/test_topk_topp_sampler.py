@@ -993,6 +993,40 @@ class TestTritonTopkTopp:
         )
         _assert_exact_filter(source, actual, k, p)
 
+    @pytest.mark.parametrize("k,p", [(20, None), (1000, 0.9)])
+    def test_exact_nan_at_a_cut_outside_the_first_bins(self, k, p):
+        """NaN orders as -inf where it used to be ranked first: among equal logits,
+        whose cut is the radix select, and in a short row whose k-th logit lies more
+        than 16 nats below the max, where a tier picks the NaN of its last bin."""
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 32000
+        source = torch.zeros(3, vocab)
+        source[0, ::4000] = float("nan")
+        source[1] = -30.0
+        source[1, :10] = 1.0
+        source[1, 500:503] = float("nan")
+        source[2] = float("nan")
+        k_rows = torch.tensor([k, k, k], dtype=torch.int32)
+        p_rows = None if p is None else torch.full((3,), p)
+        actual = apply_top_k_top_p_triton(source.clone(), k_rows, p_rows)
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k_rows, p_rows)
+
+        vocab = 200
+        source = torch.full((1, vocab), float("-inf"))
+        source[0, :10] = 1.0
+        source[0, 10:25] = -30.0
+        source[0, [12, 20, 28]] = float("nan")
+        k_rows = torch.tensor([20], dtype=torch.int32)
+        actual = apply_top_k_top_p_triton(source.clone(), k_rows, None)
+        source, actual = (
+            t.masked_fill(t.isnan(), float("-inf")) for t in (source, actual)
+        )
+        _assert_exact_filter(source, actual, k_rows, None)
+
     def test_exact_nucleus_past_a_refined_pick(self):
         """A top-p-only nucleus of ~120 tokens over 300 near-tied maxima (one per
         supergroup of 256), each with a runner-up in another group. The tier refines
