@@ -68,6 +68,7 @@ class NoSignalServer(uvicorn.Server):
         self._accept_tasks: set[asyncio.Task] = set()
         self._connecting = 0
         self.engine_errored = False
+        self.shutdown_requested = False
 
     @contextlib.contextmanager
     def capture_signals(self) -> Generator[None, None, None]:
@@ -262,6 +263,9 @@ async def serve_http(
         if shutdown_event.is_set():
             return
         logger.info_once("[shutdown] API server: shutdown triggered")
+        # Set before the engine stops: the engine's shutdown must not be
+        # reported as an engine failure.
+        server.shutdown_requested = True
         shutdown_event.set()
 
     async def dummy_shutdown() -> None:
@@ -301,9 +305,11 @@ async def serve_http(
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task
-        engine_died = not shutdown_event.is_set() and (
-            getattr(server, "engine_errored", False)
-            or (
+        # A signal that arrives after the engine died (a failed health check
+        # makes the orchestrator send one) must not turn the exit code into 0.
+        engine_died = getattr(server, "engine_errored", False) or (
+            not shutdown_event.is_set()
+            and (
                 engine_client is not None
                 and getattr(engine_client, "errored", False)
                 and not getattr(engine_client, "is_running", True)
@@ -327,6 +333,8 @@ async def serve_http(
                 " ".join(process.cmdline()),
             )
         logger.info_once("[shutdown] API server: shutting down FastAPI HTTP server")
+        if getattr(server, "engine_errored", False):
+            return errored_shutdown()
         return server.shutdown()
     finally:
         if shutdown_task is not None:
@@ -348,18 +356,28 @@ async def watchdog_loop(server: uvicorn.Server, engine: EngineClient):
         terminate_if_errored(server, engine)
 
 
-def terminate_if_errored(server: uvicorn.Server, engine: EngineClient):
+def terminate_if_errored(
+    server: uvicorn.Server,
+    engine: EngineClient,
+    *,
+    error: BaseException | None = None,
+):
     """See discussions here on shutting down a uvicorn server
     https://github.com/encode/uvicorn/discussions/1103
     In this case we cannot await the server shutdown here
     because handler must first return to close the connection
     for this request.
+
+    `error` is the engine error a request handler just caught; the engine's
+    `errored` flag can lag behind it.
     """
+    if getattr(server, "shutdown_requested", False):
+        return
     engine_errored = engine.errored and not engine.is_running
     keep_alive = (
         envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
     )
-    if not keep_alive and engine_errored:
+    if not keep_alive and (engine_errored or error is not None):
         logger.error_once(
             "Engine has errored; shutting down API server with non-zero exit code."
         )

@@ -303,6 +303,11 @@ and, when `min_tokens` is set, 128 stop token IDs including the model's EOS
 token IDs. Larger requests are rejected with HTTP 400 and the engine keeps
 serving.
 
+DeepSeek V4.1 tool schemas expanded from `tool_reference` parts are limited to
+4 MiB per chat request. The limit counts each rendered schema across all
+conversation turns. Requests exceeding it receive HTTP 400 before the expanded
+prompt is tokenized.
+
 ### Recommendations
 
 - **Public-facing deployments:** Consider setting `VLLM_MAX_N_SEQUENCES` to a value appropriate for your workload (e.g., `64` or `128`) to limit the blast radius of a single request.
