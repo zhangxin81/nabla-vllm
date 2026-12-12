@@ -16,16 +16,27 @@ from vllm.v1.engine import async_llm as async_llm_module
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineDeadError
 
-MODEL = "hmellor/tiny-random-LlamaForCausalLM"
 TIMEOUT_SEC = 30
 FAILURE_LOG = "AsyncLLM output_handler failed."
 STOP_LOG = "Engine core gone during shutdown; output handler exiting"
 
 
-def _make_engine() -> AsyncLLM:
+@pytest.fixture(scope="module")
+def model_path(tmp_path_factory) -> str:
+    """Nabla serves only its own architectures, so stand in for the upstream test
+    model with a tiny Qwen4Exp model and dummy weights."""
+    from tests.utils import write_tiny_qwen4exp_model
+
+    return write_tiny_qwen4exp_model(
+        str(tmp_path_factory.mktemp("shutdown-race-model"))
+    )
+
+
+def _make_engine(model_path: str) -> AsyncLLM:
     return AsyncLLM.from_engine_args(
         AsyncEngineArgs(
-            model=MODEL,
+            model=model_path,
+            load_format="dummy",
             enforce_eager=True,
             kernel_config=KernelConfig(enable_jit_warmup=False),
         )
@@ -55,7 +66,9 @@ async def _start_long_request(engine: AsyncLLM) -> asyncio.Task:
 
 
 @pytest.mark.asyncio
-async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypatch):
+async def test_requested_stop_is_not_reported_as_a_failure(
+    caplog_vllm, monkeypatch, model_path
+):
     real_cancel = async_llm_module.cancel_task_threadsafe
 
     def cancel_after_handler_exits(task: asyncio.Task) -> None:
@@ -70,7 +83,7 @@ async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypa
         async_llm_module, "cancel_task_threadsafe", cancel_after_handler_exits
     )
 
-    engine = _make_engine()
+    engine = _make_engine(model_path)
     try:
         request = await _start_long_request(engine)
         await asyncio.get_running_loop().run_in_executor(None, engine.shutdown)
@@ -90,8 +103,8 @@ async def test_requested_stop_is_not_reported_as_a_failure(caplog_vllm, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_death_outside_shutdown_is_still_reported(caplog_vllm):
-    engine = _make_engine()
+async def test_death_outside_shutdown_is_still_reported(caplog_vllm, model_path):
+    engine = _make_engine(model_path)
     try:
         request = await _start_long_request(engine)
         engine.engine_core.resources.engine_manager.processes[0].kill()
@@ -104,3 +117,29 @@ async def test_death_outside_shutdown_is_still_reported(caplog_vllm):
 
     assert FAILURE_LOG in caplog_vllm.text
     assert STOP_LOG not in caplog_vllm.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_handler_still_fails_in_flight_requests(
+    monkeypatch, model_path
+):
+    engine = _make_engine(model_path)
+    try:
+        request = await _start_long_request(engine)
+        handler_blocked = asyncio.Event()
+
+        async def stop_reading_outputs():
+            handler_blocked.set()
+            await asyncio.Event().wait()
+
+        # Force the race: shutdown cancels the handler before it reads the
+        # client's EngineDeadError.
+        monkeypatch.setattr(
+            engine.engine_core, "get_output_async", stop_reading_outputs
+        )
+        await asyncio.wait_for(handler_blocked.wait(), TIMEOUT_SEC)
+        await asyncio.get_running_loop().run_in_executor(None, engine.shutdown)
+        with pytest.raises(EngineDeadError):
+            await asyncio.wait_for(request, TIMEOUT_SEC)
+    finally:
+        engine.shutdown()
