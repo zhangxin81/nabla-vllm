@@ -390,6 +390,7 @@ class NixlPullConnector(NixlBaseConnector):
             self.connector_scheduler = NixlPullConnectorScheduler(
                 vllm_config, self.engine_id, kv_cache_config
             )
+            self.kv_load_timeout = self.connector_scheduler.kv_load_timeout
             self.connector_worker = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None

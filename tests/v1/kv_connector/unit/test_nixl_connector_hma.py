@@ -71,6 +71,7 @@ def region_pull_worker():
     worker._disconnected_remote_engines = set()
     worker._invalid_remote_engines = set()
     worker._remote_registration_generations = {}
+    worker._aborted_recvs = set()
     worker.use_mla, worker._has_mamba = True, False
     worker.dcp_size = 1
     worker.dcp_rank = 0
@@ -487,6 +488,7 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler._reqs_in_batch = set()
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_recv = {}
+    scheduler._reqs_awaiting_recv = set()
     scheduler.use_host_buffer = False
     scheduler.is_bidirectional_kv_xfer_enabled = False
     scheduler._is_hma_required = False
@@ -1689,6 +1691,7 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
     scheduler.kv_cache_manager.cache_blocks = MagicMock()  # type: ignore[method-assign]
     scheduler.failed_recving_kv_req_ids = {"req-1"}
     scheduler.finished_recving_kv_req_ids = {"req-1"}
+    scheduler.kv_load_wait_started = {}
     scheduler.prefix_replay_tokens = 0
 
     request = MagicMock()

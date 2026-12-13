@@ -202,6 +202,7 @@ The lease mechanism is controlled through `kv_connector_extra_config` in `--kv-t
 |-------------------------|---------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `kv_lease_duration`     | 30s     | Initial lease duration on P. Heartbeat interval and extension amount are derived automatically (`interval = duration // 6`, `extension = duration * 2 // 3`). |
 | `decoder_kv_blocks_ttl` | 480s    | TTL for KV blocks cached on D in bidirectional transfer mode. Simple fixed timeout, not renewed via heartbeats.                                               |
+| `kv_load_timeout`       | 480s    | Pull mode: time a request on D may wait for its KV. A request still waiting fails with a retryable error; its blocks stay allocated until its reads resolve.  |
 
 ```bash
 vllm serve <MODEL> \
@@ -215,5 +216,11 @@ vllm serve <MODEL> \
 `kv_load_failure_policy` (top-level `--kv-transfer-config`, default `fail`) decides what
 happens to a request whose remote read was declined because the lease had run out: `fail`
 ends it with an error, `recompute` prefills it locally.
+
+`kv_load_timeout` bounds how long a request waits for its KV, counted from the moment the
+decoder allocates its blocks. It covers reads that stay in flight and requests whose
+connection to the prefiller is never set up, which the lease cannot see. The decoder
+scheduler applies it; the blocks of a timed-out request are released once its reads
+complete or fail. Under `recompute` the timeout is not applied.
 
 For full NixlConnector configuration details, see the [NixlConnector Usage Guide](../features/nixl_connector_usage.md).
