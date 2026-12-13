@@ -203,6 +203,10 @@ class ParserEngineToolAdapter(ToolParser):
         self._parser_engine = self._parser_engine_cls(tokenizer, tools, **kwargs)  # type: ignore[call-arg]
 
     @property
+    def has_incomplete_tool_calls(self) -> bool:
+        return self._parser_engine.has_incomplete_tool_calls
+
+    @property
     def skip_reasoning_parsing(self) -> bool:
         return self._parser_engine.skip_reasoning_parsing
 

@@ -217,6 +217,27 @@ class TestArgConverter:
         assert result["n"] == "42"
         assert isinstance(result["n"], str)
 
+    def test_unclosed_final_parameter_recovered_on_non_partial(self):
+        raw = self._raw(("city", "true", "Tokyo"))
+        raw += f"<{_PARAM_OPEN.format(name='count', is_str='false')}5"
+        assert json.loads(_dsml_arg_converter(raw, partial=False)) == {
+            "city": "Tokyo",
+            "count": 5,
+        }
+
+        raw_bad_json = f"<{_PARAM_OPEN.format(name='bad', is_str='false')}[broken"
+        assert json.loads(_dsml_arg_converter(raw_bad_json, partial=False)) == {
+            "bad": "[broken"
+        }
+
+    @pytest.mark.parametrize("partial", [True, False])
+    def test_unclosed_repeated_parameter_does_not_overwrite_closed_value(self, partial):
+        raw = self._raw(("city", "true", "Paris"))
+        raw += f"<{_PARAM_OPEN.format(name='city', is_str='true')}Lyon"
+        assert json.loads(_dsml_arg_converter(raw, partial=partial)) == {
+            "city": "Paris"
+        }
+
 
 class TestImplicitParameterClose:
     def test_non_streaming_recovers_next_parameter(self, mock_tokenizer, mock_request):
@@ -1541,6 +1562,60 @@ class TestArgValueExtender:
         assert json.loads(_dsml_arg_converter(raw_args, True)) == {"k": "def f():\n"}
         assert _dsml_arg_value_extender(raw_args) is not None
 
+    @pytest.mark.parametrize(
+        ("text", "expected_name", "expected_args"),
+        [
+            (
+                f"{DSML_TOOL_START}\n{DSML_INVOKE_PREFIX}WebFetch{DSML_INVOKE_NAME_END}\n"
+                f"<{_PARAM_OPEN.format(name='url', is_str='true')}"
+                "https://example.com",
+                "WebFetch",
+                {"url": "https://example.com"},
+            ),
+            (
+                f"{DSML_TOOL_START}\n{DSML_INVOKE_PREFIX}get_weather{DSML_INVOKE_NAME_END}\n"
+                f"<{_PARAM_OPEN.format(name='city', is_str='true')}"
+                "Paris</｜DSML｜para",
+                "get_weather",
+                {"city": "Paris</｜DSML｜para"},
+            ),
+            (
+                f"{DSML_TOOL_START}\n{DSML_INVOKE_PREFIX}Read{DSML_INVOKE_NAME_END}\n"
+                f"<{_PARAM_OPEN.format(name='file_path', is_str='true')}/tmp/a"
+                f"{DSML_INVOKE_END}\n{DSML_TOOL_END}",
+                "Read",
+                {"file_path": "/tmp/a"},
+            ),
+        ],
+        ids=["truncated_value", "truncated_close_marker", "missing_close"],
+    )
+    def test_truncated_and_unclosed_parameter_parity(
+        self, mock_tokenizer, mock_request, text, expected_name, expected_args
+    ):
+        """A parameter left open, by a cut or by a missing close tag, must
+        give the same valid JSON on the streaming and non-streaming paths."""
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, chat_template_kwargs={"thinking": False}
+        )
+        extracted = parser.extract_tool_calls(text, mock_request)
+        assert extracted.tools_called is True
+        assert len(extracted.tool_calls) == 1
+        assert extracted.tool_calls[0].function.name == expected_name
+        extracted_args = extracted.tool_calls[0].function.arguments
+        assert json.loads(extracted_args) == expected_args
+
+        stream_parser = DeepSeekV4Parser(
+            mock_tokenizer, chat_template_kwargs={"thinking": False}
+        )
+        results = simulate_tool_streaming(stream_parser, mock_request, list(text))
+        finish_delta = stream_parser.finish_streaming()
+        if finish_delta is not None:
+            results.append((finish_delta, text))
+        assert collect_function_name(results) == expected_name
+        streamed_args = collect_tool_arguments(results)
+        assert json.loads(streamed_args) == expected_args
+        assert streamed_args == extracted_args
+
 
 # ── Malformed DSML markup must not leak into content (#51914) ─────────
 
@@ -1636,10 +1711,10 @@ class TestMalformedDsmlNoise:
         self, mock_tokenizer, mock_request, wrapper
     ):
         """A registered spelling mentioned in prose behaves exactly like a
-        prose mention of the real wrapper: the opener starts a tool block and
-        the rest of the message is dropped. That is pre-existing behavior of
-        `<｜DSML｜tool_calls>`; the variants must not differ from it either
-        way."""
+        prose mention of the real wrapper: the opener starts a tool block
+        and an invoke-less block falls back to content verbatim (#62051).
+        The variants must not differ from the canonical spelling either
+        way, modulo the spelling itself."""
         template = "The opener looks like {} and then params follow. Done."
         text = template.format(wrapper)
         reference = template.format(DSML_TOOL_START)
@@ -1649,7 +1724,8 @@ class TestMalformedDsmlNoise:
             reference, mock_request
         )
         assert result.tools_called == expected.tools_called
-        assert result.content == expected.content
+        assert result.content == text
+        assert expected.content == reference
 
         results = simulate_tool_streaming(
             self._parser(mock_tokenizer), mock_request, list(text)
@@ -1657,7 +1733,9 @@ class TestMalformedDsmlNoise:
         expected_results = simulate_tool_streaming(
             self._parser(mock_tokenizer), mock_request, list(reference)
         )
-        assert collect_content(results) == collect_content(expected_results)
+        assert collect_content(results) == collect_content(expected_results).replace(
+            DSML_TOOL_START, wrapper
+        )
 
     @pytest.mark.parametrize("wrapper", _WRAPPER_VARIANTS)
     @pytest.mark.parametrize("chunk_size", [1, 3, None], ids=lambda c: f"chunk={c}")
@@ -1701,3 +1779,55 @@ class TestMalformedDsmlNoise:
         assert output.tool_calls[0]["name"] == "get_weather"
         assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "Seoul"}
         assert "DSML" not in (output.content or "")
+
+
+# ── A tool block that never became a call, and a call cut inside its name ──
+
+
+class TestInvokeLessToolBlock:
+    def test_falls_back_to_content(self, mock_tokenizer, mock_request):
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, chat_template_kwargs={"thinking": False}
+        )
+        text = (
+            f"Before tools.{DSML_TOOL_START}\n<url>https://x.com</url>\n{DSML_TOOL_END}"
+        )
+
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tools_called is False
+        assert result.tool_calls == []
+        assert result.content == text
+
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        assert collect_content(results) == text
+
+    def test_after_call_stays_dropped(self, mock_tokenizer, mock_request):
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, chat_template_kwargs={"thinking": False}
+        )
+        call = _tool_calls(_invoke("get_weather", ("city", "true", "Seoul")))
+        text = call + f"{DSML_TOOL_START}\n<url>https://x.com</url>\n{DSML_TOOL_END}"
+
+        result = parser.extract_tool_calls(text, mock_request)
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+
+        assert [c.function.name for c in result.tool_calls] == ["get_weather"]
+        assert result.content in (None, "")
+        assert collect_function_name(results) == "get_weather"
+        assert collect_content(results) == ""
+
+    def test_name_truncated_call_yields_no_call(self, mock_tokenizer, mock_request):
+        text = f"Sure.\n{DSML_TOOL_START}\n{DSML_INVOKE_PREFIX}WebF"
+        parser = DeepSeekV4Parser(
+            mock_tokenizer, chat_template_kwargs={"thinking": False}
+        )
+        result = parser.extract_tool_calls(text, mock_request)
+
+        assert result.tools_called is False
+        assert result.tool_calls == []
+
+        results = simulate_tool_streaming(parser, mock_request, list(text))
+        assert not collect_function_name(results)
+        assert not collect_tool_arguments(results)
+        assert collect_content(results).strip() == "Sure."

@@ -129,10 +129,19 @@ def _dsml_arg_converter(
         if open_param:
             name, is_str, value, _ = open_param
             if is_str == "true":
-                params[name] = value
-            else:
+                params.setdefault(name, value)
+            elif name not in params:
                 with contextlib.suppress(json.JSONDecodeError, ValueError):
                     params[name] = json.loads(value)
+    elif open_param := _match_open_param(
+        raw_args, last_end, partial_param_re, param_start
+    ):
+        name, is_str, value, _ = open_param
+        if name not in params:
+            if is_str != "true":
+                with contextlib.suppress(json.JSONDecodeError, ValueError):
+                    value = json.loads(value)
+            params[name] = value
 
     return json.dumps(params, ensure_ascii=False)
 
@@ -283,6 +292,12 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
             ),
+            # An invoke-less block is not a tool call: close it and fall the
+            # buffered preamble text back to content (#62051).
+            (ParserState.TOOL_PREAMBLE, "TOOL_END"): Transition(
+                ParserState.CONTENT,
+                (EventType.TEXT_CHUNK,),
+            ),
             (ParserState.CONTENT, "INVOKE_PREFIX"): Transition(
                 ParserState.TOOL_NAME,
                 (EventType.TOOL_CALL_START,),
@@ -332,6 +347,8 @@ def deepseek_v4_config(thinking: bool = False) -> ParserEngineConfig:
         arg_converter=_dsml_arg_converter,
         arg_structural_chars=frozenset(">"),
         arg_value_extender=_dsml_arg_value_extender,
+        preamble_fallback_to_content=True,
+        drop_name_truncated_calls=True,
         strip_content_whitespace_with_tools=False,
         tool_args_json=False,
     )

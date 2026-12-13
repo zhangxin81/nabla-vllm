@@ -96,6 +96,9 @@ class ChatStreamProcessor:
             delta = maybe_filter_parallel_tool_calls(delta, self.request)
         if finish_reason is not None:
             finish_reason = resolve_finish_reason(
-                finish_reason, self.request, self.tools_streamed
+                finish_reason,
+                self.request,
+                self.tools_streamed,
+                self.parser is not None and self.parser.has_incomplete_tool_calls,
             )
         return ChatStreamStep(delta, finish_reason)

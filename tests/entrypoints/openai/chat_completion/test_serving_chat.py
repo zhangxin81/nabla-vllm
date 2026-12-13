@@ -962,6 +962,7 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
 
     class RecordingParser:
         tool_parser_cls = None
+        has_incomplete_tool_calls = False
 
         def __init__(self, *args, **kwargs):
             self.prompt_token_ids = None
@@ -1024,6 +1025,7 @@ async def test_chat_full_generator_parse_runs_off_event_loop():
 
     class BlockingParser:
         tool_parser_cls = None
+        has_incomplete_tool_calls = False
 
         def set_prompt_token_ids(self, prompt_token_ids):
             pass
@@ -3519,6 +3521,26 @@ def test_resolve_finish_reason(
     )
     assert (
         resolve_finish_reason(engine_finish_reason, request, tool_calls_made)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("engine_finish_reason", "expected"),
+    [("stop", "stop"), ("length", "length")],
+)
+def test_resolve_finish_reason_open_call(engine_finish_reason, expected):
+    """A call the model left open is a truncation like `length`: it is not
+    reported as a completed `tool_calls` turn."""
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "test"}],
+        tools=_TOOL_FINISH_REASON_TOOLS,
+    )
+    assert (
+        resolve_finish_reason(
+            engine_finish_reason, request, True, tool_calls_incomplete=True
+        )
         == expected
     )
 
