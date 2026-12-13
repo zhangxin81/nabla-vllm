@@ -178,6 +178,7 @@ def test_qsa_fused_prepare_matches_unfused(
 
     from vllm.model_executor.layers.rotary_embedding import get_rope
 
+    torch.manual_seed(20261211)
     device = "cuda"
     rope_params = {
         "partial_rotary_factor": 0.25,
@@ -326,6 +327,13 @@ def test_qsa_fused_prepare_matches_unfused(
     q_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
     k_weight = torch.randn(D, dtype=torch.bfloat16, device=device) * 0.2
 
+    # An all-ones head gives (1.75, 1.125) in the first pair after RMSNorm.
+    # At position 1 the two rotary products almost cancel.
+    if indexer_dtype == torch.bfloat16:
+        projected_qk[:, :D] = 1
+        q_weight[0] = 0.75
+        q_weight[rope.rotary_dim // 2] = 0.125
+
     fused_query = torch.empty(num_tokens, HQ, D, dtype=indexer_dtype, device=device)
     # The main-attention cache follows the recipe's pairing with the indexer.
     main = _make_main_inputs(num_tokens, indexer_dtype == torch.float8_e4m3fn)
@@ -398,6 +406,11 @@ def test_qsa_fused_prepare_matches_unfused(
         assert_fp8_within_one_ulp(fused_query, unfused_query)
     else:
         torch.testing.assert_close(fused_query, unfused_query, rtol=RTOL, atol=ATOL)
+        # Pair zero uses the temporal position for both RoPE and MRoPE.
+        cos, sin = rope.cos_sin_cache[logical_positions].float().chunk(2, dim=-1)
+        expected = (1.75 * cos[:, 0] - 1.125 * sin[:, 0]).bfloat16()
+        for query in (fused_query, unfused_query):
+            torch.testing.assert_close(query[:, 0, 0], expected, rtol=0, atol=0)
     assert torch.equal(fused_raw.view(torch.int16), unfused_raw.view(torch.int16))
     if indexer_dtype == torch.float8_e4m3fn:
         assert_fp8_within_one_ulp(fused_compressed, unfused_compressed)
