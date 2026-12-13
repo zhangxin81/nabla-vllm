@@ -287,6 +287,14 @@ class Parser:
         """Return the number of reasoning tokens in generated token IDs."""
         return 0
 
+    @property
+    def has_incomplete_tool_calls(self) -> bool:
+        """Whether the last parse ended inside a tool call the model never closed."""
+        return (
+            self._tool_parser is not None
+            and self._tool_parser.has_incomplete_tool_calls
+        )
+
 
 def structured_outputs_to_format(params: StructuredOutputsParams) -> Format | None:
     """Map StructuredOutputsParams in a XGrammar Format."""

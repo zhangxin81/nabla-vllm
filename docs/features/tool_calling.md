@@ -83,6 +83,16 @@ Remember that it's the caller's responsibility to:
 
 For more advanced usage, including parallel tool calls and different model-specific parsers, see the sections below.
 
+## Truncated tool calls
+
+A tool call can be cut off before the model finishes it, by `max_tokens`, by a `stop` string or by an EOS token. Check `finish_reason` before running the calls in `message.tool_calls`:
+
+* `finish_reason="length"` means the output hit `max_tokens`. A call in the message may be incomplete.
+* `finish_reason="stop"` with tool calls in the message means the model stopped inside a call, for example on a `stop` string. The call carries the arguments generated up to that point. This applies to the DeepSeek V4 / V4.1 parsers (`deepseek_v4`, `deepseek_v41`).
+* `finish_reason="tool_calls"` means every call in the message was closed by the model.
+
+For DeepSeek V4 / V4.1, a call cut off inside the tool name is dropped instead of being sent with empty arguments, and a tool block that contains no call is returned as content.
+
 ## Named Function Calling
 
 vLLM supports named function calling in the chat completion API when the server runs a tool parser. Start the server with both `--enable-auto-tool-choice` and `--tool-call-parser`. vLLM loads the parser named by `--tool-call-parser` only when `--enable-auto-tool-choice` is also set. Without a loaded parser, a request with a named `tool_choice` returns HTTP 400. Requests to models in the official Mistral format and to gpt-oss models are not rejected by this check.

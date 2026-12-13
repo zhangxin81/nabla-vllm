@@ -94,6 +94,11 @@ class ToolParser:
         else:
             self.tools = []
 
+    @property
+    def has_incomplete_tool_calls(self) -> bool:
+        """Whether the last parse ended inside a tool call the model never closed."""
+        return False
+
     def get_remaining_unstreamed_args(self) -> str:
         """Return tool call arguments parsed but not yet streamed."""
         if not self.prev_tool_call_arr:

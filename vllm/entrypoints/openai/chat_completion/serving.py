@@ -1078,7 +1078,10 @@ class OpenAIServingChat(GenerateBaseServing):
                 message=message,
                 logprobs=logprobs,
                 finish_reason=resolve_finish_reason(
-                    output.finish_reason, request, bool(message.tool_calls)
+                    output.finish_reason,
+                    request,
+                    bool(message.tool_calls),
+                    parser is not None and parser.has_incomplete_tool_calls,
                 ),
                 stop_reason=output.stop_reason,
                 token_ids=(

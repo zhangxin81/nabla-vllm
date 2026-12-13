@@ -614,3 +614,153 @@ def test_stray_closers_absorbed_in_reasoning_and_after_valid_call():
     )
     assert not out_a.content.strip()
     assert [c["name"] for c in out_a.tool_calls] == ["get_weather", "add"]
+
+
+# ── #62051: invoke-less block and a call cut inside its name ──
+
+INVOKE_LESS_BLOCK = "\n\n<｜DSML｜ calls>\n<url>https://x.com</url>\n</｜DSML｜ calls>"
+NAME_TRUNCATED_CALL = '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="WebF'
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("special_calls", [False, True])
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+@pytest.mark.parametrize(
+    "block",
+    [INVOKE_LESS_BLOCK]
+    + ["<｜DSML｜ calls>abc" + tail for tail in ("<", "</", "</｜DSML｜ calls")],
+)
+def test_invoke_less_block_falls_back_to_content(
+    thinking, special_calls, chunk_size, block
+):
+    """A tool block with no invoke is not a tool call: the block falls back
+    to content verbatim instead of being dropped silently."""
+    text = ("Plan.</think>" if thinking else "") + "Checking." + block
+    tokenizer, tokens = tokenizer_for(text, special_calls)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": thinking}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50 if thinking else 51],
+        )
+    )
+    reasoning, content, calls = parser_for(tokenizer, {"thinking": thinking}).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert output.reasoning == (reasoning or "") == ("Plan." if thinking else "")
+    assert output.content == (content or "") == "Checking." + block
+    assert output.tool_calls == []
+    assert not calls
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("special_calls", [False, True])
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_name_truncated_call_yields_no_call(thinking, special_calls, chunk_size):
+    """A call cut off inside its tool name never became a call: no ghost
+    call with empty arguments reaches the client on either path."""
+    text = ("Plan.</think>" if thinking else "") + "Checking." + NAME_TRUNCATED_CALL
+    tokenizer, tokens = tokenizer_for(text, special_calls)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": thinking}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50 if thinking else 51],
+        )
+    )
+    reasoning, content, calls = parser_for(tokenizer, {"thinking": thinking}).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert output.reasoning == (reasoning or "") == ("Plan." if thinking else "")
+    assert output.tool_calls == []
+    assert not calls
+    assert output.content.strip() == (content or "").strip() == "Checking."
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_invoke_less_block_after_call_stays_dropped(chunk_size):
+    """An invoke-less block after a completed call is post-call output:
+    both paths keep the turn-end drop contract."""
+    text = CALLS + "Mid turn." + INVOKE_LESS_BLOCK + "Tail."
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[51],
+        )
+    )
+    reasoning, content, calls = parser_for(tokenizer, {"thinking": False}).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert [t["name"] for t in output.tool_calls] == ["get_weather", "add"]
+    assert output.content == (content or "") == ""
+    assert [c.name for c in calls] == ["get_weather", "add"]
+    assert [t["arguments"] for t in output.tool_calls] == [c.arguments for c in calls]
+
+
+# ── A call the model left open when it stopped ──
+
+OPEN_CALL = (
+    '<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+    '<｜DSML｜ parameter name="city" string="true">Paris'
+)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_open_call_at_stream_end_is_flagged(chunk_size):
+    """A call cut inside its arguments is closed with the arguments it
+    had, and the parser reports that the model never finished it."""
+    tokenizer, tokens = tokenizer_for(OPEN_CALL, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    output = collect_output(
+        replay_streaming(
+            parser,
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[51],
+        )
+    )
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "Paris"}
+    assert parser.has_incomplete_tool_calls
+
+    parser = parser_for(tokenizer, {"thinking": False})
+    parser.parse(
+        OPEN_CALL,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert parser.has_incomplete_tool_calls
+
+
+def test_complete_call_is_not_flagged():
+    tokenizer, tokens = tokenizer_for(CALLS, False)
+    parser = parser_for(tokenizer, {"thinking": False})
+    parser.parse(
+        CALLS,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert not parser.has_incomplete_tool_calls
