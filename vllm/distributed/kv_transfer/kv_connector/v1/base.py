@@ -186,6 +186,10 @@ class KVConnectorBase_V1(ABC):
     # connector inserts a device-side dependency before the first KV read.
     supports_stream_ordered_load: bool = False
 
+    # Seconds a request may wait for its KV before the scheduler fails it
+    # under kv_load_failure_policy="fail". 0 leaves the wait unbounded.
+    kv_load_timeout: float = 0.0
+
     def start_load_kv_early(self) -> None:
         """Submit a stream-ordered load before model input preparation."""
         raise NotImplementedError("Connector has no stream-ordered load path")

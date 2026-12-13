@@ -4,7 +4,7 @@
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -12,6 +12,9 @@ import torch
 
 from vllm._custom_ops import swap_blocks_batch
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorTransferResults,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _RegionPairs,
@@ -57,6 +60,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+        # Aborted requests dropped before any READ was posted.
+        self._aborted_recvs: set[ReqId] = set()
         self.local_fastpath_early_started = False
         self._local_fastpath_stream: torch.Stream | None = None
         self._local_fastpath_waits: list[torch.Event] = []
@@ -128,9 +133,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 self._recving_metadata[req_id] = meta
             self._read_blocks_for_req(req_id, meta)
 
+        self._drop_aborted_recvs(metadata.reqs_to_abort)
+
         # Start transfers for requests whose handshakes have now finished.
         while not self._ready_requests.empty():
-            self._read_blocks_for_req(*self._ready_requests.get_nowait())
+            req_id, meta = self._ready_requests.get_nowait()
+            if req_id not in self._recving_metadata and (
+                meta.awaiting_kvs or any(meta.local_block_ids)
+            ):
+                # Aborted while its handshake was pending: the scheduler may
+                # already have reused its blocks, so only notify the producer.
+                meta = replace(
+                    meta,
+                    local_block_ids=[],
+                    local_physical_block_ids=[],
+                    awaiting_kvs=False,
+                )
+            self._read_blocks_for_req(req_id, meta)
 
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: only PCP rank 0 serves the KV, so this rank
@@ -887,6 +906,28 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         self._recving_transfers[request_id].append(unstarted)
                 raise
             self._recving_transfers[request_id].append(handle)
+
+    def _drop_aborted_recvs(self, req_ids: set[ReqId]) -> None:
+        """Report aborted requests with no READ posted as done receiving.
+
+        Nothing writes to their blocks, so the scheduler can free them. An
+        aborted request with READs posted is reported once they complete,
+        fail or time out.
+        """
+        for req_id in req_ids:
+            if (
+                req_id in self._recving_transfers
+                or req_id in self._recv_failures
+                or self._recving_metadata.pop(req_id, None) is None
+            ):
+                continue
+            self._aborted_recvs.add(req_id)
+
+    def get_transfer_results(self) -> KVConnectorTransferResults:
+        results = super().get_transfer_results()
+        results.finished_recving |= self._aborted_recvs
+        self._aborted_recvs.clear()
+        return results
 
     def _get_new_notifs(self) -> set[str]:
         """Get req_ids which got a remote xfer message. When multiple consumers

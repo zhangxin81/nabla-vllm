@@ -255,6 +255,12 @@ generation traffic first if a fully cold cache is required.
     - In bidirectional mode, the decoder caches KV blocks for multi-turn conversations. This TTL controls how long those blocks are held before being released. Unlike the prefiller lease, this TTL is not renewed via heartbeats.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"decoder_kv_blocks_ttl": 600}}'`
 
+- `kv_load_timeout` (via `kv_connector_extra_config`): Time (in seconds) a request on the decoder may wait for its KV. Pull mode only. (Optional)
+    - Default: the value of `decoder_kv_blocks_ttl` (480)
+    - A request still waiting when the time is up ends with a retryable error (HTTP 503), whether its reads are in flight or its connection to the prefiller is still being set up. Its KV blocks stay allocated until the reads complete or fail, because a read in progress can still write to them. Set to 0 or less to disable.
+    - Under `kv_load_failure_policy="recompute"` the timeout is not applied: local recomputation cannot start while a read may still write to the blocks.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_load_timeout": 60}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.

@@ -179,6 +179,11 @@ class Scheduler(SchedulerInterface):
         # Whether a preempted request's in-flight output must be dropped; see
         # KVConnectorBase_V1.requires_kv_delivery.
         self.requires_kv_delivery = False
+        # Requests parked waiting for their KV, and when each wait began.
+        self.kv_load_wait_started: dict[str, float] = {}
+        # Seconds a request may wait for its KV; a connector sets it.
+        self.kv_load_timeout = 0.0
+
         kv_transfer_config = self.vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             assert not self.is_encoder_decoder, (
@@ -193,6 +198,13 @@ class Scheduler(SchedulerInterface):
                 self.connector_prefix_cache_stats = PrefixCacheStats()
             kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
+            # Under "recompute" a failed load is recomputed locally, which
+            # cannot start while a transfer may still write to the blocks.
+            self.kv_load_timeout = (
+                0.0
+                if self.recompute_kv_load_failures
+                else float(self.connector.kv_load_timeout)
+            )
 
             # With overlapping batches (async scheduling or PP), a step may
             # still be writing a freed request's KV blocks. A consumer KV
@@ -1589,6 +1601,8 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    if self.kv_load_timeout > 0:
+                        self.kv_load_wait_started[request_id] = time.monotonic()
                     num_async_kv_loads += 1
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
@@ -2690,6 +2704,9 @@ class Scheduler(SchedulerInterface):
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
         error_req_ids = set(request_errors)
+        error_req_ids.update(
+            self._timed_out_kv_loads(kv_connector_output, request_errors)
+        )
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
@@ -3252,6 +3269,7 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        self.kv_load_wait_started.pop(request.request_id, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
@@ -3706,6 +3724,7 @@ class Scheduler(SchedulerInterface):
         """
         assert self.connector is not None
 
+        self.kv_load_wait_started.pop(request.request_id, None)
         load_failed = request.request_id in self.failed_recving_kv_req_ids
         if load_failed:
             # Request had KV load failures; num_computed_tokens was already
@@ -3919,6 +3938,54 @@ class Scheduler(SchedulerInterface):
                 affected_req_ids.add(request.request_id)
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
+
+    def _timed_out_kv_loads(
+        self,
+        kv_connector_output: KVConnectorOutput | None,
+        errors: dict[str, RequestError],
+    ) -> set[str]:
+        """Requests that waited for their KV longer than `kv_load_timeout`.
+
+        A request whose KV arrived this step runs instead. The blocks of a
+        failed request stay allocated until the connector reports it finished
+        receiving, because a transfer may still be writing to them.
+
+        Returns:
+            The timed-out request IDs, each with its error added to `errors`.
+
+        """
+        if not self.kv_load_wait_started:
+            return set()
+        now = time.monotonic()
+        arrived = (
+            kv_connector_output.finished_recving if kv_connector_output else None
+        ) or ()
+        timed_out = [
+            req_id
+            for req_id, started in self.kv_load_wait_started.items()
+            if req_id not in self.finished_recving_kv_req_ids
+            and req_id not in arrived
+            and now - started >= self.kv_load_timeout
+        ]
+        for req_id in timed_out:
+            waited = now - self.kv_load_wait_started[req_id]
+            errors[req_id] = RequestError(
+                code="kv_load_timeout",
+                message=(
+                    f"Waited {waited:.0f} s for remote KV, longer than "
+                    f"kv_load_timeout={self.kv_load_timeout:g} s. Please retry."
+                ),
+                retryable=True,
+            )
+            logger.error(
+                "Request %s waited %.0f s for its KV (kv_load_timeout=%g s); "
+                "failing it. Its blocks stay allocated until its transfer "
+                "completes or fails.",
+                req_id,
+                waited,
+                self.kv_load_timeout,
+            )
+        return set(timed_out)
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""

@@ -195,6 +195,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+        # A request waits for every child, so the most permissive applies.
+        self.kv_load_timeout = max(
+            (c.kv_load_timeout for c in self._connectors), default=0.0
+        )
 
         assert vllm_config.kv_transfer_config is not None
         self._all_support_hma = MultiConnector.all_children_support_hma(

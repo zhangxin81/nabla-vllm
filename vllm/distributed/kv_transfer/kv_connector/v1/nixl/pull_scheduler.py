@@ -45,6 +45,12 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if self.local_fastpath_enabled and transfer.kv_buffer_device != "cuda":
             raise ValueError("NIXL local fast path requires kv_buffer_device='cuda'")
         self.local_boot_id = get_boot_id() if self.local_fastpath_enabled else None
+        # A request parked waiting for its KV fails after this long.
+        self.kv_load_timeout = float(
+            transfer.get_from_extra_config(
+                "kv_load_timeout", self.decoder_kv_blocks_ttl
+            )
+        )
 
     def _uses_local_fastpath(self, params: dict[str, Any]) -> bool:
         marker = params.get("nixl_local_fastpath")
@@ -237,14 +243,17 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                     # cache hit is indicated with an empty list.
                     local_fastpath = self._uses_local_fastpath(params)
                     params["_nixl_local_fastpath_selected"] = local_fastpath
+                    # Parked in WAITING_FOR_REMOTE_KVS only when there is
+                    # something to pull; a full local hit stays RUNNING.
+                    awaiting_kvs = num_external_tokens > 0 and not local_fastpath
                     self._reqs_need_recv[request.request_id] = (
                         request,
                         local_block_ids,
                         local_num_computed_blocks,
-                        # Parked in WAITING_FOR_REMOTE_KVS only when there is
-                        # something to pull; a full local hit stays RUNNING.
-                        num_external_tokens > 0 and not local_fastpath,
+                        awaiting_kvs,
                     )
+                    if awaiting_kvs:
+                        self._reqs_awaiting_recv.add(request.request_id)
 
                 else:
                     logger.warning(
@@ -285,6 +294,13 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
+
+        if request.request_id in self._reqs_awaiting_recv:
+            # The scheduler holds the blocks until every worker reports the
+            # request in finished_recving; workers that have no READ in flight
+            # for it report it as soon as they learn of the abort.
+            self._reqs_awaiting_recv.remove(request.request_id)
+            self._reqs_to_abort.add(request.request_id)
 
         if params.get("do_remote_prefill"):
             # If do_remote_prefill is still True when the request is finished,
