@@ -527,10 +527,13 @@ class MistralParser(ParserEngine):
         self,
         content: str,
         request: ChatCompletionRequest,
+        content_token_ids: Sequence[int] = (),
     ) -> ExtractedToolCallInformation:
         if self._is_pre_v11:
             return self._legacy_extract_tool_calls(content, request)
-        return super().extract_tool_calls_from_content(content, request)
+        return super().extract_tool_calls_from_content(
+            content, request, content_token_ids
+        )
 
     def _legacy_extract_tool_calls(
         self,
