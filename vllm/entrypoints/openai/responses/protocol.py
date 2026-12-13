@@ -150,6 +150,9 @@ ResponseInputOutputMessage: TypeAlias = (
     list[ChatCompletionMessageParam] | list[ResponseRawMessageAndToken]
 )
 ResponseInputOutputItem: TypeAlias = ResponseInputItemParam | ResponseOutputItem
+ServiceTier: TypeAlias = Literal[
+    "auto", "default", "flex", "scale", "priority", "fast", "ultrafast"
+]
 
 
 def _default_input_image_details(value: Any) -> Any:
@@ -230,7 +233,7 @@ class PromptCacheOptions(OpenAIBaseModel):
     """OpenAI prompt_cache_options; defined here because openai>=2.25 lacks it"""
 
     mode: Literal["implicit", "explicit"] = "implicit"
-    ttl: Literal["30m"] = "30m"
+    ttl: Literal["30m", "12h"] = "30m"
     comparison_response_id: str | None = None
 
 
@@ -295,7 +298,7 @@ class ResponsesRequest(OpenAIBaseModel):
             "without affecting model inference."
         ),
     )
-    service_tier: Literal["auto", "default", "flex", "scale", "priority"] = "auto"
+    service_tier: ServiceTier = "auto"
     store: bool | None = True
     stream: bool | None = False
     temperature: float | None = None
@@ -484,6 +487,13 @@ class ResponsesRequest(OpenAIBaseModel):
         ),
     )
     # --8<-- [end:responses-extra-params]
+
+    @field_validator(
+        "service_tier", mode="before", json_schema_input_type=ServiceTier | None
+    )
+    @classmethod
+    def _default_null_service_tier(cls, value: object) -> object:
+        return "auto" if value is None else value
 
     @field_validator("prompt_cache_retention", mode="before")
     @classmethod
@@ -937,7 +947,7 @@ class ResponsesResponse(OpenAIBaseModel):
     prompt_cache_retention: PromptCacheRetention | None = None
     reasoning: Reasoning | None = None
     safety_identifier: str | None = None
-    service_tier: Literal["auto", "default", "flex", "scale", "priority"]
+    service_tier: ServiceTier
     status: ResponseStatus
     text: ResponseTextConfig | None = None
     top_logprobs: int | None = None
