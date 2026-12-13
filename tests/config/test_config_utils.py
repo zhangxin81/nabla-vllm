@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
+import weakref
 from dataclasses import dataclass
 from enum import Enum
 
 import pytest
+from pydantic import ValidationError
 
 from vllm.config.cache import CacheConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import (
+    _config_hash_cache,
     get_attr_docs,
     get_compile_factors,
     hash_config,
+    hash_config_cached,
     hash_factors,
     normalize_value,
 )
@@ -43,6 +48,21 @@ class SimpleConfig:
 
 class DummyLogprobsMode(Enum):
     RAW_LOGITS = "raw_logits"
+
+
+def test_hash_config_cached_does_not_leave_stale_object_ids():
+    """Released configs must not leave hashes that a reused object ID can hit."""
+    config = CacheConfig()
+    key = id(config)
+    config_ref = weakref.ref(config)
+    assert hash_config_cached(config) == hash_config(config)
+    assert key in _config_hash_cache
+
+    del config
+    gc.collect()
+
+    assert config_ref() is None
+    assert key not in _config_hash_cache
 
 
 def test_hash_factors_deterministic():
@@ -286,6 +306,27 @@ print(hash_factors(envs.compile_factors()))
         "compile_factors hash differs between fresh initializations - "
         "dynamic env vars may not be properly ignored"
     )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("kv_cache_memory_bytes", [0, -1])
+def test_cache_config_rejects_non_positive_kv_cache_memory_bytes(
+    kv_cache_memory_bytes,
+):
+    with pytest.raises(ValidationError, match="kv_cache_memory_bytes") as exc_info:
+        CacheConfig(kv_cache_memory_bytes=kv_cache_memory_bytes)
+    message = str(exc_info.value)
+    assert str(kv_cache_memory_bytes) in message
+    assert "> 0" in message
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1, 128 * 1024 * 1024])
+def test_cache_config_accepts_none_or_positive_kv_cache_memory_bytes(
+    kv_cache_memory_bytes,
+):
+    config = CacheConfig(kv_cache_memory_bytes=kv_cache_memory_bytes)
+    assert config.kv_cache_memory_bytes == kv_cache_memory_bytes
 
 
 def test_cache_config_hash_ignores_kv_cache_sizing_knobs():
