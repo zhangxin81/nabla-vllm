@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import gc
 import os
 import socket
 import time
@@ -54,6 +55,7 @@ from vllm.transformers_utils.config import maybe_register_config_serialize_by_va
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
+from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.engine import CheckpointState, EngineCoreRequest, PauseMode
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.engine.core_client import EngineCoreClient
@@ -323,6 +325,10 @@ class AsyncLLM(EngineClient):
                 EngineDeadError(),
             )
             cancel_task_threadsafe(handler)
+
+        # Undo the gc.freeze() from __init__ so objects allocated at init can be
+        # collected, and callers can safely use gc.freeze() later.
+        gc.unfreeze()
 
     def get_num_unfinished_requests(self) -> int:
         return self.output_processor.get_num_unfinished_requests()
@@ -970,6 +976,9 @@ class AsyncLLM(EngineClient):
                 output_processor.propagate_error(e)
 
         self.output_handler = asyncio.create_task(output_handler())
+        # Freeze GC heap after startup to reduce serving-time GC pauses.
+        # See https://github.com/vllm-project/vllm/issues/75130.
+        freeze_gc_heap()
 
     async def abort(
         self, request_id: str | Iterable[str], internal: bool = False

@@ -6114,3 +6114,28 @@ def test_handshake_listener_shutdown_with_continuous_bad_requests():
     finally:
         spam_stop.set()
         spammer.join(timeout=3)
+
+
+def test_telemetry_error_does_not_fail_a_completed_transfer(recv_worker):
+    """A DONE transfer must survive a NIXL build whose telemetry raises.
+
+    `get_xfer_telemetry` is called in the `DONE` branch, so without the
+    guard the enclosing `except Exception` turns a transfer NIXL already
+    completed into a failure, and its KV blocks are invalidated.
+    """
+    worker = recv_worker
+    worker._recving_transfers["request"] = [101]
+    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
+    worker.nixl_wrapper.get_xfer_telemetry.side_effect = RuntimeError(
+        "nixlNoTelemetryError"
+    )
+
+    results = worker.get_transfer_results()
+
+    assert results.finished_recving == {"request"}
+    assert not results.failed_recving
+    assert worker.get_block_ids_with_load_errors() == set()
+    worker.nixl_wrapper.release_xfer_handle.assert_called_once_with(101)
+    assert worker.xfer_stats.data["num_failed_transfers"] == []
+    # The sample is skipped, not recorded with placeholder values.
+    assert worker.xfer_stats.data["transfer_duration"] == []
