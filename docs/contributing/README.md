@@ -7,17 +7,27 @@ CUDA, P/D serving and target-operator optimizations. Start with the
 Report reproducible bugs, regressions or measured improvements in
 [this repository](https://github.com/zhangxin81/nabla-vllm/issues).
 
-This is an independently maintained vLLM downstream. The DCO, AI attribution,
-review and documentation requirements below remain applicable; upstream
-reviewer rosters, governance and CI services describe upstream vLLM. A retained
-workflow file does not establish a working Nabla GPU CI service.
+This is an independently maintained vLLM downstream. The DCO for open-source
+contributions, AI attribution, review and documentation requirements below
+remain applicable; upstream reviewer rosters, governance and CI services
+describe upstream vLLM. A retained workflow file does not establish a working
+Nabla GPU CI service.
 
 For GitHub agent tasks, shared skills, lightweight CI and maintenance workflows,
 see [Developing with agents](agents.md).
 
 ## License
 
-See [LICENSE](../../LICENSE).
+See [LICENSE-SCOPE.md](../../LICENSE-SCOPE.md) for the per-file license scope.
+Upstream-derived and unlisted original project content uses Apache-2.0.
+Third-party material retains its own license. The original files explicitly
+listed in `LICENSE-SCOPE.md` use `LicenseRef-MITNC-1.0`.
+
+Original contributions to files already listed in the MITNC-1.0 scope, and new
+files explicitly added to that scope, require the express grant described under
+[MITNC-1.0 contributions](#mitnc-10-contributions). All other original
+contributions are provided under Apache-2.0. Update `LICENSE-SCOPE.md` in the
+same change when adding MITNC-1.0 material.
 
 ## Developing
 
@@ -180,9 +190,9 @@ code quality and improve the efficiency of the review process.
 
 ### DCO and Signed-off-by
 
-When contributing changes to this project, you must agree to the [DCO](../../DCO).
-Commits must include a `Signed-off-by:` header which certifies agreement with
-the terms of the DCO.
+For Apache-2.0 and other open-source contributions, you must agree to the
+[DCO](../../DCO). Those commits must include a `Signed-off-by:` header which
+certifies agreement with the terms of the DCO.
 
 Using `-s` with `git commit` will automatically add this header.
 
@@ -193,6 +203,26 @@ Using `-s` with `git commit` will automatically add this header.
       It will bring up a `git` window where you can modify the `Author` and enable `Sign-off commit`.
     - **VSCode**: Open the [Settings editor](https://code.visualstudio.com/docs/configure/settings)
       and enable the `Git: Always Sign Off` (`git.alwaysSignOff`) field.
+
+### MITNC-1.0 contributions
+
+MITNC-1.0 is source-available, not an open-source license. A DCO sign-off does
+not by itself grant permission to submit MITNC-1.0 material.
+
+A PR that adds or modifies a file in the MITNC-1.0 scope must include this
+express statement in the PR description or commit trailer:
+
+```text
+License: LicenseRef-MITNC-1.0
+```
+
+By submitting the contribution with that statement, the contributor licenses
+the original contribution under `LicenseRef-MITNC-1.0` and represents that
+they have the right to submit it under those terms. Keep `Signed-off-by:` for
+commit provenance when required by repository checks, but do not rely on it as
+the MITNC-1.0 license grant. For a commit that mixes open-source and MITNC-1.0
+material, the DCO continues to govern the open-source portion and this express
+grant governs the MITNC-1.0 portion.
 
 ### AI Assisted Contributions
 

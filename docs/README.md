@@ -72,8 +72,9 @@ CUDA IPC、H20、H100、B200、FlashMLA。
 
 ## 来源和贡献 / Upstream, history, and contributions
 
-上游来源是 [vLLM](https://github.com/vllm-project/vllm)，沿用 Apache-2.0 许可和
-源码版权。main 已整理为单一初始快照，旧 checkout 迁移见
+上游来源是 [vLLM](https://github.com/vllm-project/vllm)。vLLM 衍生内容沿用
+Apache-2.0 许可和源码版权；明确列出的原创文档与 benchmark 产物采用 MITNC-1.0，
+逐文件范围见[许可证范围](../LICENSE-SCOPE.md)。main 已整理为单一初始快照，旧 checkout 迁移见
 [历史说明](design/nabla_history.md)。项目问题和建议提交到
 [nabla-vllm GitHub](https://github.com/zhangxin81/nabla-vllm/issues)，
 开发流程见[贡献指南](contributing/README.md)。

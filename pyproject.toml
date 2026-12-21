@@ -16,8 +16,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nabla-vllm"
 authors = [{name = "nabla-vllm Contributors"}, {name = "vLLM Team"}]
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = "Apache-2.0 AND LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "LICENSE-SCOPE.md", "LICENSES/LicenseRef-MITNC-1.0.txt"]
 readme = "README.md"
 description = "NVIDIA CUDA inference for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash, with P/D disaggregation and operator kernel buckets"
 classifiers = [

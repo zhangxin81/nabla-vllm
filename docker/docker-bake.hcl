@@ -89,10 +89,17 @@ target "_labels" {
   ]
 }
 
+target "_test_labels" {
+  inherits = ["_labels"]
+  labels = {
+    "org.opencontainers.image.licenses" = "Apache-2.0 AND LicenseRef-MITNC-1.0"
+  }
+}
+
 # Build targets
 
 target "test" {
-  inherits = ["_common", "_labels"]
+  inherits = ["_common", "_test_labels"]
   target   = "test"
   tags     = ["vllm:test"]
   output   = ["type=docker"]
@@ -108,7 +115,7 @@ target "openai" {
 # Ubuntu 24.04 targets
 
 target "test-ubuntu2404" {
-  inherits = ["_common", "_labels"]
+  inherits = ["_common", "_test_labels"]
   target   = "test"
   tags     = ["vllm:test-ubuntu24.04"]
   args = {
