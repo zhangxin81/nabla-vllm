@@ -318,7 +318,11 @@ nabla-vllm 基于 [vLLM](https://github.com/vllm-project/vllm)，初始上游基
 `898a7c68c2d1e869ebde2ce25ffbfc1e253bf0b4`。
 main 已整理为单一初始源码快照，由 `zhangxin81` 维护。
 旧 checkout 的迁移见[历史说明](docs/design/nabla_history.md)。
-沿用其 [Apache-2.0 许可](LICENSE)，并保留上游来源和源码版权声明。
+vLLM 衍生内容沿用其 [Apache-2.0 许可](LICENSE)，并保留上游来源和源码版权声明。
+完全原创且可分离的文档与 benchmark 产物采用
+[MITNC-1.0](LICENSES/LicenseRef-MITNC-1.0.txt)。逐文件范围、第三方内容例外及
+新增文件规则见[许可证范围](LICENSE-SCOPE.md)。MITNC-1.0 是 source-available
+许可，不是 OSI 认可的开源许可证。
 贡献时遵循 [AGENTS.md](AGENTS.md) 和现有领域指南；PR 应说明设计、重复工作检查、
 实际测试与 AI 辅助范围。
 
