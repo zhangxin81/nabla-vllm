@@ -881,6 +881,29 @@ def _recv_metadata(remote_engine_id: str, req_id: str = "req") -> NixlConnectorM
     return meta
 
 
+def test_start_load_kv_skips_empty_recv_metadata():
+    """Aborted-before-schedule cleanup recvs carry no blocks to receive;
+    they must not create a `_recving_metadata` entry that no completion
+    notification can ever pop."""
+    w = _StubWriterWorker.fresh()
+    w._send_heartbeats = lambda metadata: None
+    w._logical_to_kernel_block_ids = lambda x, ratio: x
+
+    params = {
+        "remote_block_ids": (),
+        "remote_engine_id": "prefill-engine",
+        "remote_request_id": "p-req",
+        "remote_host": "localhost",
+        "remote_port": 1234,
+        "tp_size": 1,
+    }
+    meta = NixlConnectorMetadata()
+    meta.add_new_req_to_recv("req-empty", [], params)
+    w.start_load_kv(meta)
+
+    assert w._recving_metadata == {}
+
+
 def test_start_load_kv_refreshes_engine_last_active_on_d_side():
     """D receiving a push refreshes `_engine_last_active` for the prefill
     remote, but only once that engine is connected (handshaked into
