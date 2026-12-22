@@ -47,9 +47,16 @@ nabla-vllm 从 vLLM 出发，为 **Qwen3.8-Flash-Next** 和
 - [模型范围](docs/models/supported_models.md)：确认 checkpoint architecture 和验证边界。
 - [NIXL P/D 配置](docs/features/nixl_connector_usage.md)：检查同机 P/D、缓存几何和 CUDA IPC 前提。
 - [PR 集成记录](docs/design/nabla_vllm_pr_integration.md)：看哪些上游 PR 已被吸收、适配和验证。
-- [缓存回退与 Connector 对照](docs/benchmarks/nabla-vllm/h100-cache-rollback-20261122.md)：看当前默认版本相对原始 vLLM 的 H100 服务结果。
+- [v0.3 H100 发版验证](docs/benchmarks/nabla-vllm/v03-h100-release-20261222.md)：看已完成的 Qwen 4P4D、MTP、故障路径、定向 pytest 和 v0.2 同机对照。
+- [缓存回退与 Connector 对照](docs/benchmarks/nabla-vllm/h100-cache-rollback-20261122.md)：看缓存回退版本相对原始 vLLM 的历史 H100 服务结果。
 
 ## 近期 H20/H100 记录
+
+v0.3.0 发版验证在 8×H100 上完成了 Qwen3.8-Flash-Next-FP8 的 4P4D 主路径首轮：
+普通 NIXL 39 个点、CUDA IPC 18 个点、前缀缓存 12 个点均为零失败；
+MTP P K=1／D K=4 与 KV 读取故障路径也已运行。定向 GPU/CPU pytest 和 v0.2
+同机对照已完成；逐作业状态、混合方向的性能差值与未覆盖边界见
+[v0.3 H100 发版验证](docs/benchmarks/nabla-vllm/v03-h100-release-20261222.md)。
 
 目标模型的 PLE 输入准备、工作区 view、Humming buffer 计划和 IPC 注册地址查找
 已减少重复构造；H20／H100 默认覆盖到 1024-token prefill Graph，显式配置优先。
@@ -127,7 +134,7 @@ nabla-vllm 承接这些优化，按目标模型和硬件适配、验证，并保
 目标模型使用原始 vLLM 的缓存资源管理方式。每个已集成 PR 的验证范围见
 [PR 集成记录](docs/design/nabla_vllm_pr_integration.md)，历史测试只适用于记录中的源码。
 
-## 当前默认版本的性能对照
+## 缓存回退版本的历史性能对照
 
 修正后的缓存回退版本与未经修改的 vLLM
 `8e45c458f619dbabff879c0f53c58fd9f296e983`
