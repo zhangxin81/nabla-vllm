@@ -85,6 +85,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from ..common.mamba_state import resolve_mamba_speculative_window
 from ..common.qsa import packed_qsa_block_size
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -235,6 +236,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             )
 
         if layer_type == "linear_attention":
+            state_speculative_window = resolve_mamba_speculative_window(
+                vllm_config, vllm_config.num_speculative_tokens
+            )
             fused_norm = None
             if vllm_config.compilation_config.mode == CompilationMode.NONE:
                 from vllm.model_executor.layers.mamba.gdn.fused_gated_norm import (
@@ -252,6 +256,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     vllm_config.compilation_config.mode == CompilationMode.NONE
                 ),
                 fused_gdn_gated_rms_norm=fused_norm,
+                state_speculative_window=state_speculative_window,
             )
         elif layer_type in _QSA_LAYER_TYPES:
             use_qsa = getattr(config, "indexer_n_heads", None) is not None
@@ -947,6 +952,7 @@ class Qwen4ExpForCausalLM(
             if vllm_config.speculative_config
             else 0
         )
+        num_spec = resolve_mamba_speculative_window(vllm_config, num_spec)
         hc_count = hf_config.hc_count
         hc_hidden_size = hf_config.hidden_size * hc_count
         return MambaStateShapeCalculator.short_conv_state_shape(
@@ -978,6 +984,7 @@ class Qwen4ExpForCausalLM(
             if vllm_config.speculative_config
             else 0
         )
+        num_spec = resolve_mamba_speculative_window(vllm_config, num_spec)
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
             tp_size,
             hf_config.linear_num_key_heads,

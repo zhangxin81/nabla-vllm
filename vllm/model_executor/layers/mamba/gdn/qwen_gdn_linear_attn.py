@@ -409,8 +409,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         fused_gdn_gated_rms_norm: (
             Callable[..., torch.Tensor | QuantizedActivation] | None
         ) = None,
+        state_speculative_window: int | None = None,
     ) -> None:
         super().__init__(config, vllm_config, prefix)
+        if state_speculative_window is not None:
+            self.num_spec = state_speculative_window
 
         self.num_k_heads = config.linear_num_key_heads
         self.num_v_heads = config.linear_num_value_heads

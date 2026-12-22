@@ -20,6 +20,7 @@ import vllm.model_executor.layers.vocab_parallel_embedding as embedding_module
 import vllm.model_executor.parameter as parameter_module
 import vllm.models.qwen4_exp.common.ngram_embedding as ngram_embedding_module
 import vllm.models.qwen4_exp.nvidia.ngram_embedding as nvidia_ngram_embedding_module
+import vllm.models.qwen4_exp.nvidia.ple_layer as ple_layer_module
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from tests.v1.core.utils import full_layer, mamba_layer
@@ -2542,6 +2543,52 @@ def test_prefill_exports_conv_window_at_checkpoint(
         )
         conv_state[slot, :, :state_len] = without_checkpoint[slot, :, :state_len]
     assert torch.equal(conv_state, without_checkpoint)
+
+
+@pytest.mark.parametrize("state_layout", ["SD", "DS"])
+def test_short_conv_uses_padded_ple_state_prefix(
+    monkeypatch, state_layout: str
+) -> None:
+    """A wider peer speculative window must leave the active state at the front."""
+    module = object.__new__(Qwen4ExpPLELayer)
+    nn.Module.__init__(module)
+    module.prefix = "model.ple"
+    module.conv_state_len = 4
+    module.state_speculative_window = 3
+    module.short_conv_dilation = 1
+    module.conv1d = nn.Conv1d(2, 2, kernel_size=3, groups=2)
+    canonical_cache = torch.arange(20).reshape(1, 2, 10)
+    cache = (
+        canonical_cache if state_layout == "DS" else canonical_cache.transpose(-1, -2)
+    )
+    module.kv_cache = (cache,)
+
+    metadata = object.__new__(PleShortConvAttentionMetadata)
+    monkeypatch.setattr(
+        ple_layer_module,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={module.prefix: metadata}),
+    )
+    monkeypatch.setattr(
+        ple_layer_module,
+        "is_conv_state_dim_first",
+        lambda: state_layout == "DS",
+    )
+    captured = {}
+    monkeypatch.setattr(
+        module,
+        "_short_conv_dilated_dispatch",
+        lambda **kwargs: captured.update(kwargs),
+    )
+
+    module._short_conv(
+        torch.zeros(1, 2),
+        torch.zeros(1, 2),
+        outer_residual=None,
+    )
+
+    assert captured["conv_state"].data_ptr() == cache.data_ptr()
+    torch.testing.assert_close(captured["conv_state"], canonical_cache[..., :7])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused gate needs CUDA")

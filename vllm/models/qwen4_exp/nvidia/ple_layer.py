@@ -32,6 +32,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadata,
 )
 
+from ..common.mamba_state import resolve_mamba_speculative_window
 from ..common.ops.ple import ple_conv, ple_gate
 from .ngram_embedding import Qwen4ExpNGramEmbedding
 
@@ -103,7 +104,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
             state_len=self.conv_state_len
         )
-        self.num_spec_tokens = vllm_config.num_speculative_tokens
+        self.state_speculative_window = resolve_mamba_speculative_window(
+            vllm_config, vllm_config.num_speculative_tokens
+        )
         self.activation = "silu"
         self.ple_embedding = Qwen4ExpNGramEmbedding(
             config,
@@ -194,7 +197,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             tp_world_size=1,
             intermediate_size=self.hc_hidden_size,
             conv_kernel=self.conv_state_len + 1,
-            num_spec=self.num_spec_tokens,
+            num_spec=self.state_speculative_window,
         )
 
     def get_prefill_checkpoint_alignment(self) -> int | None:
@@ -410,7 +413,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             conv_state = conv_state.transpose(-1, -2)
         conv_weights = self.conv1d.weight.squeeze(1)
 
-        state_capacity = self.conv_state_len + self.num_spec_tokens
+        state_capacity = self.conv_state_len + self.state_speculative_window
         if state_capacity > 0:
             state_size = conv_state.size(-1)
             if state_size < state_capacity:
@@ -419,7 +422,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                     f"dilated convolution: got {state_size}, "
                     f"expect at least {state_capacity}."
                 )
-            conv_state = conv_state[..., -state_capacity:]
+            conv_state = conv_state[..., :state_capacity]
         self._short_conv_dilated_dispatch(
             inputs=inputs,
             residual=residual,

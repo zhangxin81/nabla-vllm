@@ -261,6 +261,11 @@ generation traffic first if a fully cold cache is required.
     - Under `kv_load_failure_policy="recompute"` the timeout is not applied: local recomputation cannot start while a read may still write to the blocks.
     - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"kv_load_timeout": 60}}'`
 
+- `mamba_speculative_window` (via `kv_connector_extra_config`): Number of speculative slots reserved in Qwen4Exp GDN and PLE convolution state pages. (Optional)
+    - Default: the local `num_speculative_tokens`
+    - When P and D use different speculative depths, set the same value on both sides, at least as large as the larger depth. Otherwise the convolution state page sizes differ and NIXL rejects the handshake. Put the field in each NIXL connector's `kv_connector_extra_config`; nested `MultiConnector` configurations follow the same rule for every NIXL leaf.
+    - Example: `--kv-transfer-config '{"kv_connector_extra_config": {"mamba_speculative_window": 4}}'`
+
 ## Bidirectional KV Transfer (Multi-turn)
 
 In standard disaggregated prefilling, KV cache flows in one direction: Prefill (P) computes the KV cache and Decode (D) reads from P. For multi-turn conversations this is wasteful — D already holds the KV cache corresponding to the generated tokens from prior turns, yet P must recompute it from scratch on every new turn. Bidirectional KV transfer lets P **pull** existing KV blocks from D via RDMA before computing only the new tokens, significantly reducing Time-To-First-Token (TTFT) for long-prefill such as **multi-turn heavy scenarios**.

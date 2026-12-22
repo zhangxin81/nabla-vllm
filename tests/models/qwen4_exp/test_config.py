@@ -567,3 +567,148 @@ def test_hc_sp_shards_rows_keeps_small_eager_forwards_replicated(tmp_path):
         assert limit is not None and graph_tokens(resolved) == limit > 0
     eager = EngineArgs(**args, enforce_eager=True).create_engine_config()
     assert graph_tokens(eager) == 0
+
+
+def _mamba_nixl_shapes(
+    num_speculative_tokens: int,
+    *,
+    kv_connector: str = "NixlConnector",
+    extra_config: dict | None = None,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    hf_config = SimpleNamespace(
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        hc_count=2,
+        hidden_size=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=hf_config),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens
+        ),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector=kv_connector,
+            kv_connector_extra_config=extra_config or {},
+        ),
+    )
+    return (
+        Qwen4ExpForCausalLM.get_ple_mamba_state_shape_from_config(vllm_config)[0],
+        Qwen4ExpForCausalLM.get_gdn_mamba_state_shape_from_config(vllm_config)[0],
+    )
+
+
+@pytest.mark.parametrize(
+    "connector,extra_config",
+    [
+        ("NixlConnector", {"mamba_speculative_window": 4}),
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_connector_extra_config": {"mamba_speculative_window": 4},
+                    },
+                    {"kv_connector": "ExampleConnector"},
+                ]
+            },
+        ),
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {
+                        "kv_connector": "MultiConnector",
+                        "kv_connector_extra_config": {
+                            "connectors": [
+                                {
+                                    "kv_connector": "NixlPullConnector",
+                                    "kv_connector_extra_config": {
+                                        "mamba_speculative_window": 4
+                                    },
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        ),
+    ],
+)
+def test_mamba_nixl_state_shapes_use_shared_speculative_window(
+    connector: str, extra_config: dict
+) -> None:
+    prefill_shapes = _mamba_nixl_shapes(
+        1, kv_connector=connector, extra_config=extra_config
+    )
+    decode_shapes = _mamba_nixl_shapes(
+        4, kv_connector=connector, extra_config=extra_config
+    )
+
+    assert prefill_shapes == decode_shapes
+    assert set(prefill_shapes[0]) == {13, 32}
+    assert set(prefill_shapes[1]) == {7, 48}
+
+
+def test_mamba_state_shapes_track_local_speculative_tokens_by_default() -> None:
+    prefill_shapes = _mamba_nixl_shapes(1)
+    decode_shapes = _mamba_nixl_shapes(4)
+
+    assert prefill_shapes != decode_shapes
+    assert set(prefill_shapes[0]) == {10, 32}
+    assert set(decode_shapes[0]) == {13, 32}
+    assert set(prefill_shapes[1]) == {4, 48}
+    assert set(decode_shapes[1]) == {7, 48}
+
+
+def test_mamba_nixl_state_shapes_reject_insufficient_speculative_window() -> None:
+    with pytest.raises(ValueError, match="must be positive and at least"):
+        _mamba_nixl_shapes(4, extra_config={"mamba_speculative_window": 3})
+
+    with pytest.raises(ValueError, match="must be positive and at least"):
+        _mamba_nixl_shapes(1, extra_config={"mamba_speculative_window": 0})
+
+
+@pytest.mark.parametrize("window", [True, 4.5, "4"])
+def test_mamba_speculative_window_requires_integer(window) -> None:
+    with pytest.raises(ValueError, match="must be set to a positive integer"):
+        _mamba_nixl_shapes(1, extra_config={"mamba_speculative_window": window})
+
+
+def test_mamba_multi_connector_rejects_disagreeing_speculative_windows() -> None:
+    extra_config = {
+        "connectors": [
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"mamba_speculative_window": 4},
+            },
+            {
+                "kv_connector": "NixlPullConnector",
+                "kv_connector_extra_config": {"mamba_speculative_window": 5},
+            },
+        ]
+    }
+
+    with pytest.raises(ValueError, match="must agree on mamba_speculative_window"):
+        _mamba_nixl_shapes(1, kv_connector="MultiConnector", extra_config=extra_config)
+
+
+def test_mamba_multi_connector_requires_window_on_every_nixl_child() -> None:
+    extra_config = {
+        "connectors": [
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"mamba_speculative_window": 4},
+            },
+            {"kv_connector": "NixlPushConnector"},
+        ]
+    }
+
+    with pytest.raises(ValueError, match="on every NIXL connector"):
+        _mamba_nixl_shapes(1, kv_connector="MultiConnector", extra_config=extra_config)

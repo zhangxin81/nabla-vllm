@@ -72,6 +72,9 @@ The following files are original work by `zhangxin81` and are licensed under
 - `docs/benchmarks/nabla-vllm/qwen38-profile-stage-categories.csv`
 - `docs/benchmarks/nabla-vllm/qwen38-profile-validation.json`
 - `docs/benchmarks/nabla-vllm/throughput-r1.svg`
+- `docs/benchmarks/nabla-vllm/v03-h100-release-20261222.md`
+- `docs/benchmarks/nabla-vllm/v03-h100-release-prefix.csv`
+- `docs/benchmarks/nabla-vllm/v03-h100-release-serving.csv`
 - `docs/contributing/agents.md`
 - `docs/design/nabla_history.md`
 - `docs/design/nabla_vllm_pr_integration.md`

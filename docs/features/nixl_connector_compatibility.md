@@ -95,6 +95,13 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 - `block-size` (heterogeneous block size, subject to restrictions above)
 - Number of KV cache blocks (determined by available memory on each instance)
 - `num_speculative_tokens` (prefill and decode may use different draft depths)
+- `mamba_speculative_window` for Qwen4Exp GDN and PLE convolution state pages.
+  When P and D use different speculative depths, set this value to the same
+  positive integer on both sides, at least as large as the larger
+  `num_speculative_tokens`. This reserves matching convolution state geometry
+  so NIXL can transfer the complete state page. It defaults to the local
+  `num_speculative_tokens`; with no explicit value, P and D must have equal
+  speculative depths.
 - Draft-model `attention_backend` (each instance auto-selects independently; the
   resulting KV block layout is validated at handshake time rather than via the
   compatibility hash)

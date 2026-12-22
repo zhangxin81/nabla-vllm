@@ -50,13 +50,17 @@ CUDA IPC、H20、H100、B200、FlashMLA。
 - [离线推理](serving/offline_inference.md)：直接跑通目标模型。
 - [在线服务](serving/online_serving/README.md)：用 `nabla-vllm` / `vllm serve` 启动服务。
 - [NIXL P/D 配置](features/nixl_connector_usage.md)：检查传输与缓存条件。
-- [H100 对照](benchmarks/nabla-vllm/h100-cache-rollback-20261122.md) 与 [H20 优化记录](benchmarks/nabla-vllm/h20-input-host-planning-20261123.md)：查看当前版本的性能证据。
+- [v0.3 H100 发版验证](benchmarks/nabla-vllm/v03-h100-release-20261222.md)：查看已完成的 H100 覆盖、pytest 与 v0.2 同机对照。
+- [历史 H100 对照](benchmarks/nabla-vllm/h100-cache-rollback-20261122.md) 与 [H20 优化记录](benchmarks/nabla-vllm/h20-input-host-planning-20261123.md)：查看缓存回退版本和 H20 历史记录。
 
 ## 性能证据对应具体版本 / Benchmarks and validation
 
 [下游 PR 集成](design/nabla_vllm_pr_integration.md)记录源提交和实际适配。
 [上游 PR 吸收记录](design/nabla_vllm_upstream_intake.md)记录每日筛选 vLLM 和 SGLang PR 的结论：
 哪些移植后开了 PR、哪些在 H100 验证后不取、哪些对照源码后确认不适用。
+[v0.3 H100 发版验证](benchmarks/nabla-vllm/v03-h100-release-20261222.md)
+记录已完成的 Qwen 4P4D 主路径、异构 MTP、故障路径、定向 pytest，以及
+v0.2 同机输出对照和代表点性能；逐作业状态与未覆盖边界分开记录。
 [H100 对照](benchmarks/nabla-vllm/h100-cache-rollback-20261122.md)与
 [H20 输入准备和 CPU 计划优化](benchmarks/nabla-vllm/h20-input-host-planning-20261123.md)
 使用不同源码与负载，分别保留原始结果和输出差异。
