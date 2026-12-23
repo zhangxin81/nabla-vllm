@@ -59,6 +59,34 @@ def reset_default_device():
     torch.set_default_device(original_device)
 
 
+@pytest.mark.skipif(
+    not FLASHINFER_TOPK_TOPP_SUPPORTED,
+    reason="Requires CUDA and flashinfer",
+)
+def test_vocab_topk_honors_flashinfer_sampler_switch(monkeypatch):
+    """VLLM_USE_FLASHINFER_SAMPLER=0 must also keep the vocab top-k that
+    drafters use off FlashInfer, so a top-k JIT build that cannot succeed on
+    this toolchain can be avoided with the documented switch."""
+    import flashinfer
+
+    from vllm.model_executor.layers import logits_processor
+
+    def failing_top_k(*args, **kwargs):
+        raise RuntimeError("FlashInfer top-k JIT build failed")
+
+    monkeypatch.setattr(flashinfer, "top_k", failing_top_k)
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    logits_processor._flashinfer_topk.cache_clear()
+    scores = torch.randn(4, 4096, device=DEVICE_TYPE)
+    try:
+        values, ids = logits_processor._topk(scores, 8)
+    finally:
+        logits_processor._flashinfer_topk.cache_clear()
+    expected = torch.topk(scores, 8, dim=-1)
+    assert torch.equal(values, expected.values)
+    assert torch.equal(ids, expected.indices)
+
+
 def test_topk_impl_equivalence():
     torch.set_default_device(DEVICE_TYPE)
     generator = Generator(device=DEVICE_TYPE).manual_seed(33)
