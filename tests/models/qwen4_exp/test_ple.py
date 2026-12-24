@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import torch
@@ -2722,3 +2723,149 @@ def test_ple_state_shares_a_gdn_group(compressed_key_size):
     ) - _get_kv_cache_bytes_per_block(default, KVCacheLayout.BLHNC)
     assert 0 <= widened <= ple.real_page_size_bytes
     assert (widened == 0) == (compressed_key_size == 128)
+
+
+def _non_contiguous_like(tensor: torch.Tensor) -> torch.Tensor:
+    strided = torch.zeros(
+        (*tensor.shape[:-1], tensor.shape[-1] * 2),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )[..., ::2]
+    assert strided.shape == tensor.shape and not strided.is_contiguous()
+    return strided
+
+
+@pytest.mark.parametrize(
+    "non_contiguous_arg",
+    ["norm_key_w", "norm_query_w", "norm_conv_w"],
+)
+def test_ple_gate_rejects_non_contiguous_norm_weights(
+    non_contiguous_arg: str,
+) -> None:
+    from vllm.models.qwen4_exp.common.ops.ple import ple_gate
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    num_tokens, hc, h = 4, 4, 8
+    kv = torch.zeros(num_tokens, (hc + 1) * h, dtype=torch.bfloat16, device=device)
+    key, value = kv[:, : hc * h], kv[:, hc * h :]
+    hidden = torch.zeros(num_tokens, hc * h, dtype=torch.bfloat16, device=device)
+    weights = {
+        name: torch.zeros(hc * h, dtype=torch.bfloat16, device=device)
+        for name in ("norm_key_w", "norm_query_w", "norm_conv_w")
+    }
+    weights[non_contiguous_arg] = _non_contiguous_like(weights[non_contiguous_arg])
+
+    with pytest.raises(AssertionError, match=non_contiguous_arg):
+        ple_gate(
+            key,
+            value,
+            hidden,
+            weights["norm_key_w"],
+            weights["norm_query_w"],
+            weights["norm_conv_w"],
+            1e-6,
+        )
+
+
+@pytest.mark.parametrize(
+    "non_contiguous_arg",
+    [
+        "input_ids",
+        "query_start_loc",
+        "ngram_context",
+        "layer_multipliers",
+        "ngram_heads_vocab_sizes",
+        "ngram_heads_offsets",
+        "output",
+    ],
+)
+def test_ple_ngram_ids_rejects_non_contiguous_tensors(
+    non_contiguous_arg: str,
+) -> None:
+    from vllm.models.qwen4_exp.common.ops.ple import ple_ngram_ids
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    args = {
+        "input_ids": torch.zeros(4, dtype=torch.int32, device=device),
+        "query_start_loc": torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+        "ngram_context": torch.zeros((2, 2), dtype=torch.int32, device=device),
+        "layer_multipliers": torch.ones(3, dtype=torch.int64, device=device),
+        "ngram_heads_vocab_sizes": torch.full(
+            (4,), 8, dtype=torch.int64, device=device
+        ),
+        "ngram_heads_offsets": torch.zeros(4, dtype=torch.int64, device=device),
+        "output": torch.zeros((4, 4), dtype=torch.int64, device=device),
+    }
+    args[non_contiguous_arg] = _non_contiguous_like(args[non_contiguous_arg])
+
+    with pytest.raises(AssertionError, match=non_contiguous_arg):
+        ple_ngram_ids(
+            args["input_ids"],
+            args["query_start_loc"],
+            args["ngram_context"],
+            args["layer_multipliers"],
+            args["ngram_heads_vocab_sizes"],
+            args["ngram_heads_offsets"],
+            eos_token_id=0,
+            heads_per_ngram=2,
+            output=args["output"],
+        )
+
+
+@pytest.mark.parametrize(
+    ("non_contiguous_arg", "mode"),
+    [
+        ("inputs", "decode"),
+        ("residual", "decode"),
+        ("conv_weights", "decode"),
+        ("outer_residual", "decode"),
+        ("token_indices", "decode"),
+        ("has_initial_states", "decode"),
+        ("query_start_loc", "spec"),
+        ("num_accepted_tokens", "spec"),
+        ("query_start_loc", "prefill"),
+        ("has_initial_states", "prefill"),
+    ],
+)
+def test_ple_conv_rejects_non_contiguous_flat_tensors(
+    non_contiguous_arg: str,
+    mode: Literal["decode", "spec", "prefill"],
+) -> None:
+    from vllm.models.qwen4_exp.common.ops.ple import ple_conv
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # Keep conv_state transposed and state_indices strided to verify those
+    # stride-aware arguments remain accepted.
+    conv_state = torch.zeros((4, 3, 4), dtype=torch.bfloat16, device=device)
+    conv_state = conv_state.transpose(-1, -2)
+    state_indices = torch.zeros((2, 4), dtype=torch.int32, device=device)[:, 0]
+    assert not conv_state.is_contiguous() and not state_indices.is_contiguous()
+
+    tensors = {
+        "inputs": torch.zeros((2, 4), dtype=torch.bfloat16, device=device),
+        "residual": torch.zeros((2, 4), dtype=torch.bfloat16, device=device),
+        "conv_weights": torch.zeros((4, 3), dtype=torch.bfloat16, device=device),
+        "outer_residual": torch.zeros((2, 4), dtype=torch.bfloat16, device=device),
+        "query_start_loc": torch.tensor([0, 1, 2], dtype=torch.int32, device=device),
+        "num_accepted_tokens": torch.ones(2, dtype=torch.int32, device=device),
+        "has_initial_states": torch.zeros(2, dtype=torch.bool, device=device),
+        "token_indices": torch.arange(2, dtype=torch.int64, device=device),
+    }
+    tensors[non_contiguous_arg] = _non_contiguous_like(tensors[non_contiguous_arg])
+
+    with pytest.raises(AssertionError, match=non_contiguous_arg):
+        ple_conv(
+            inputs=tensors["inputs"],
+            residual=tensors["residual"],
+            conv_state=conv_state,
+            conv_weights=tensors["conv_weights"],
+            state_indices=state_indices,
+            outer_residual=tensors["outer_residual"],
+            mode=mode,
+            dilation=1,
+            query_start_loc=tensors["query_start_loc"],
+            num_accepted_tokens=tensors["num_accepted_tokens"],
+            has_initial_states=tensors["has_initial_states"],
+            spec_query_len=2 if mode == "spec" else 1,
+            token_indices=tensors["token_indices"],
+        )
