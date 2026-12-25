@@ -761,7 +761,6 @@ class SpeculativeConfig:
         """
         ignored_factors = {
             "enforce_eager",
-            "num_speculative_tokens",
             "model",
             "method",
             "draft_tensor_parallel_size",
@@ -781,7 +780,6 @@ class SpeculativeConfig:
             "parallel_drafting",
             "target_model_config",
             "target_parallel_config",
-            "num_speculative_tokens_per_batch_size",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
