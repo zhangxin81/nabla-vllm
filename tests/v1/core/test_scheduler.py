@@ -6995,6 +6995,19 @@ def test_abort_request_finished_recving():
     assert not scheduler.finished_recving_kv_req_ids
 
 
+def test_kv_transfer_completion_for_aborted_request_is_ignored():
+    scheduler = create_scheduler()
+    scheduler._update_from_kv_xfer_finished(
+        KVConnectorOutput(
+            finished_recving={"aborted-recv"},
+            finished_sending={"aborted-send"},
+        )
+    )
+    assert "aborted-recv" not in scheduler.requests
+    assert "aborted-send" not in scheduler.requests
+    assert not scheduler.finished_recving_kv_req_ids
+
+
 @pytest.mark.parametrize("reported_by", ["worker", "scheduler"])
 def test_delayed_kv_connector_free_keeps_scheduler_active(reported_by, monkeypatch):
     scheduler = create_scheduler(use_kv_connector=True)
