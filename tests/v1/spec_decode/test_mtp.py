@@ -25,8 +25,9 @@ DEVICE_TYPE = current_platform.device_type
 
 
 def test_glm_mtp_defers_lm_head(default_vllm_config):
-    from vllm.model_executor.models import deepseek_mtp
     from vllm.models.glm5next.common import mtp
+
+    from vllm.model_executor.models import deepseek_mtp
 
     config = mock.MagicMock(
         hidden_size=16,
@@ -180,3 +181,42 @@ def test_deepseek_v4_mtp_hidden_buffer_skips_dspark(method, expected):
         spec_config = SpeculativeConfig.__new__(SpeculativeConfig)
         object.__setattr__(spec_config, "method", method)
     assert needs_mtp_hidden_buffer(spec_config) is expected
+
+
+def test_mtp_on_prefill_end_skips_redundant_compaction():
+    """Skip compact_topk_indices when active K <= 1 or each request has 1 token."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
+
+    compacted_sizes: list[int] = []
+    speculator = MTPSpeculator.__new__(MTPSpeculator)
+    speculator.share_mtp_topk_indices = True
+    speculator.num_speculative_steps = 3
+    speculator.last_token_indices = torch.arange(64)
+    speculator.model = SimpleNamespace(
+        model=SimpleNamespace(
+            compact_topk_indices=lambda idx: compacted_sizes.append(idx.numel())
+        )
+    )
+
+    # Dynamic SD stepped down to K=1 or K=0: no steps 1+ will read the buffer.
+    speculator.on_prefill_end(32, num_speculative_tokens=1)
+    speculator.on_prefill_end(32, num_speculative_tokens=0)
+    assert compacted_sizes == []
+
+    # Pure single-token-per-request batch: last_token_indices is identity.
+    speculator.on_prefill_end(
+        32, num_speculative_tokens=3, is_single_token_per_req=True
+    )
+    assert compacted_sizes == []
+
+    # Active multi-step batch with multi-token requests: must compact.
+    speculator.on_prefill_end(
+        32, num_speculative_tokens=3, is_single_token_per_req=False
+    )
+    assert compacted_sizes == [32]
+
+    # Legacy 1-arg capture call preserves compaction for graph warmup.
+    speculator.on_prefill_end(16)
+    assert compacted_sizes == [32, 16]

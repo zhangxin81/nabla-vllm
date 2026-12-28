@@ -377,7 +377,9 @@ def test_flashinfer_autotune_lifecycle(
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(warmup, "_run_flashinfer_autotune_dummy_runs", events.dummy)
     monkeypatch.setattr(warmup, "replayssm_autotune_warmup", events.replayssm)
-    monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", events.kimi)
+    monkeypatch.setattr(
+        warmup, "_autotune_kimi_k3_kda_qkvg", events.kimi, raising=False
+    )
     monkeypatch.setattr(
         warmup, "autotune_hisparse_flashinfer_attention", events.hisparse
     )
@@ -574,12 +576,15 @@ class _AutotuneGroup:
             out[:] = [rank not in self.run.rejected_load_ranks for rank in self.ranks]
             assert out[self.rank_in_group] == obj
             return
+        if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[1], dict):
+            out[:] = self.run.gathered.setdefault(
+                self.ranks,
+                [self.run.cache_payload(rank) for rank in self.ranks],
+            )
+            return
         out[:] = self.run.gathered.setdefault(
             self.ranks,
-            [
-                warmup._autotune_cache_fingerprint(self.run.cache_path(rank))
-                for rank in self.ranks
-            ],
+            [self.run.cache_fingerprint(rank) for rank in self.ranks],
         )
 
     def barrier(self):
@@ -639,6 +644,16 @@ class _AutotuneRun:
 
     def cache_path(self, rank):
         return self.cache_dir / f"autotune_configs_dp0_rank{rank}.json"
+
+    def cache_payload(self, rank):
+        return warmup._read_autotune_cache(self.cache_path(rank))
+
+    def cache_fingerprint(self, rank):
+        payload = self.cache_payload(rank)
+        if payload is None:
+            return None
+        metadata, configs = payload
+        return json.dumps(metadata, sort_keys=True), len(configs)
 
     def world(self):
         return _AutotuneGroup(self, range(self.pp * self.tp))
@@ -714,7 +729,9 @@ def autotune_run(monkeypatch, tmp_path):
             warmup, "_run_flashinfer_autotune_dummy_runs", run.dummy_runs
         )
         monkeypatch.setattr(warmup, "replayssm_autotune_warmup", lambda runner: None)
-        monkeypatch.setattr(warmup, "_autotune_kimi_k3_kda_qkvg", lambda model: None)
+        monkeypatch.setattr(
+            warmup, "_autotune_kimi_k3_kda_qkvg", lambda model: None, raising=False
+        )
         return run
 
     return make_run
@@ -765,15 +782,15 @@ def test_pp1_tunes_world_group_and_saves_per_rank(autotune_run):
     assert all(groups == [(0, 1, 2, 3)] for groups in run.profile_groups.values())
 
 
-def test_mismatched_rank_caches_are_ignored_by_every_rank(autotune_run):
-    """One rank loading while others tune deadlocks the per-tactic reduce."""
+def test_mismatched_rank_caches_are_merged_and_reused(autotune_run):
+    """Ranks may hold different entries because MoE tactics are rank-keyed."""
     cold = autotune_run(pp=1, tp=4).execute()
     stale = cold.cache_path(2)
     stale.write_text(json.dumps({**json.loads(stale.read_text()), "old_gemm": 0}))
     rerun = autotune_run(pp=1, tp=4).execute()
     rerun.assert_collectives_match()
-    assert all(tuner.loaded is None for tuner in rerun.tuners.values())
-    assert set(rerun.profile_groups) == {0, 1, 2, 3}
+    assert all(tuner.loaded is not None for tuner in rerun.tuners.values())
+    assert not rerun.profile_groups and not rerun.saves
 
 
 @pytest.mark.parametrize("pp, tp", [(1, 1), (1, 4), (2, 4)])
