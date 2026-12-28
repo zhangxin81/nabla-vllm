@@ -330,7 +330,12 @@ class DefaultModelLoader(BaseModelLoader):
                 )
         if source.is_unused_weight is not None and use_safetensors:
             hf_weights_files = filter_safetensors_files_by_weight_name(
-                hf_weights_files, source.is_unused_weight
+                hf_weights_files,
+                source.is_unused_weight,
+                hf_folder=hf_folder,
+                index_file=(
+                    index_file if source.allow_patterns_overrides is None else None
+                ),
             )
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
