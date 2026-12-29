@@ -12,7 +12,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.fx as fx
@@ -282,6 +282,32 @@ class CompilerManager:
         )
         return compiled_graph
 
+    def _trace_compile_result(
+        self,
+        compile_range: Range,
+        graph_index: int,
+        source: Literal["backend", "artifact_cache", "in_process_cache"],
+        duration_s: float,
+    ) -> None:
+        trace_structured(
+            "artifact",
+            metadata_fn=lambda: {
+                "name": "vllm_piecewise_compile_result",
+                "encoding": "json",
+            },
+            payload_fn=lambda: json.dumps(
+                {
+                    "prefix": self.prefix,
+                    "backend": self.compiler.name,
+                    "piecewise_index": graph_index,
+                    "compile_range_start": compile_range.start,
+                    "compile_range_end": compile_range.end,
+                    "source": source,
+                    "duration_ms": duration_s * 1000,
+                }
+            ),
+        )
+
     @instrument(span_name="Compile graph")
     def compile(
         self,
@@ -294,10 +320,11 @@ class CompilerManager:
         num_graphs: int = 1,
         is_encoder: bool = False,
     ) -> Any:
+        start_time = time.perf_counter()
         if graph_index == 0:
             # before compiling the first graph, record the start time
             global compilation_start_time
-            compilation_start_time = time.perf_counter()
+            compilation_start_time = start_time
 
         compilation_counter.num_backend_compilations += 1
 
@@ -307,6 +334,12 @@ class CompilerManager:
         # try to load from the cache
         compiled_graph = self.load(graph, example_inputs, graph_index, compile_range)
         if compiled_graph is not None:
+            self._trace_compile_result(
+                compile_range,
+                graph_index,
+                "artifact_cache",
+                time.perf_counter() - start_time,
+            )
             if graph_index == num_graphs - 1:
                 # after loading the last graph for this shape, record the time.
                 # there can be multiple graphs due to piecewise compilation.
@@ -372,6 +405,7 @@ class CompilerManager:
                     autograd_cache_key,
                 ),
             ):
+                source: Literal["backend", "in_process_cache"] = "backend"
                 try:
                     compiled_graph, handle = self.compiler.compile(
                         graph,
@@ -383,6 +417,7 @@ class CompilerManager:
                 except StopCompiling:
                     assert cache_key is not None
                     compiled_graph = self.loaded_artifacts[cache_key]
+                    source = "in_process_cache"
             if cache_key is not None and compiled_graph is not None:
                 self.loaded_artifacts[cache_key] = compiled_graph
 
@@ -414,6 +449,10 @@ class CompilerManager:
                 self.compiler.name,
                 handle,
             )
+
+        self._trace_compile_result(
+            compile_range, graph_index, source, time.perf_counter() - start_time
+        )
 
         # after compiling the last graph, record the end time
         if graph_index == num_graphs - 1:
@@ -863,6 +902,7 @@ class VllmBackend:
         prefix: str = "",
         is_encoder: bool = False,
         use_aot_compile: bool = True,
+        preserve_precision_casts: bool = False,
     ) -> None:
         # if the model is initialized with a non-empty prefix,
         # then usually it's enough to use that prefix,
@@ -884,6 +924,7 @@ class VllmBackend:
         self.vllm_config = vllm_config
         self.compilation_config = vllm_config.compilation_config
         self.use_mega_artifact = use_aot_compile and envs.VLLM_USE_MEGA_AOT_ARTIFACT
+        self.preserve_precision_casts = preserve_precision_casts
 
         self.compiler_manager: CompilerManager = CompilerManager(
             self.compilation_config, use_aot_compile=use_aot_compile
@@ -895,6 +936,8 @@ class VllmBackend:
         # in future we need PostGradPassManager.uuid() to be executed
         # only at compile time.
         self.inductor_config = deepcopy(self.compilation_config.inductor_compile_config)
+        if preserve_precision_casts:
+            self.inductor_config["emulate_precision_casts"] = True
         # `torch.compile` is JIT compiled, so we don't need to
         # do anything here
 
@@ -1044,6 +1087,7 @@ class VllmBackend:
                     "enabled_passes": list_to_str(enabled_passes),
                     "dynamic_shapes_type": str(cc.dynamic_shapes_config.type),
                     "dynamic_shapes_evaluate_guards": cc.dynamic_shapes_config.evaluate_guards,  # noqa: E501
+                    "preserve_precision_casts": self.preserve_precision_casts,
                 }
             ),
         )
@@ -1063,6 +1107,8 @@ class VllmBackend:
             config_factors,
         ) = compute_env_and_config_hashes(vllm_config)
         compiler_factors = self.compiler_manager.compile_factors(vllm_config)
+        if self.preserve_precision_casts:
+            compiler_factors["preserve_precision_casts"] = True
         compiler_hash = hash_factors(compiler_factors)
         traced_files = self.compilation_config.traced_files
         logger.debug(
@@ -1097,7 +1143,10 @@ class VllmBackend:
         self.compilation_config.cache_dir = cache_dir
         rank = vllm_config.parallel_config.rank
         dp_rank = vllm_config.parallel_config.data_parallel_index
-        local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
+        rank_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}")
+        if self.preserve_precision_casts:
+            rank_cache_dir = os.path.join(rank_cache_dir, "preserve_casts")
+        local_cache_dir = os.path.join(rank_cache_dir, self.prefix)
         os.makedirs(local_cache_dir, exist_ok=True)
         self.compilation_config.local_cache_dir = local_cache_dir
 

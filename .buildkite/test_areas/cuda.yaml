@@ -42,6 +42,7 @@ steps:
   - vllm/config/compilation.py
   - vllm/config/vllm.py
   - vllm/compilation
+  - vllm/models/common/ops/compiled_regions.py
   - vllm/v1/worker/gpu/cudagraph_utils.py
   - vllm/v1/worker/gpu/dp_utils.py
   - vllm/v1/worker/encoder_cudagraph.py

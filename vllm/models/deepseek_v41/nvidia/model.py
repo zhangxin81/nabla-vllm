@@ -68,6 +68,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.models.common.ops.compiled_regions import compile_collapse_norm
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -1189,8 +1190,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 )
                 self.engram_swa_prefix = swa_cache_module.prefix
 
+        self._compiled_collapse = None
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, self.rms_norm_eps)
+            if not envs.VLLM_BATCH_INVARIANT:
+                self._compiled_collapse = compile_collapse_norm(
+                    vllm_config, self.norm.weight, self.rms_norm_eps
+                )
         else:
             self.norm = PPMissingLayer()
 
@@ -1449,8 +1455,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # mixes — the mix the reference applies via
         # ``last_layer.hc_pre(h, pre_mix)`` (v4.1 has no learned hc_head).
         assert pre_mix is not None
-        hidden_states = hc_collapse_triton(hidden_states, pre_mix)
-        hidden_states = self.norm(hidden_states)
+        if self._compiled_collapse is None:
+            hidden_states = self.norm(hc_collapse_triton(hidden_states, pre_mix))
+        else:
+            hidden_states = self._compiled_collapse(
+                hidden_states, pre_mix, self.norm.weight.data, self.rms_norm_eps
+            )
         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
             # Without MTP, gather only the collapsed and normalized hidden states.
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]

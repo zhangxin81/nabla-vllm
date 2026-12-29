@@ -113,6 +113,7 @@ def support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    preserve_precision_casts: bool = False,
 ) -> Callable[[type[_T]], type[_T]]: ...
 
 
@@ -128,6 +129,7 @@ def support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    preserve_precision_casts: bool = False,
 ) -> Callable[[type[_T]], type[_T]] | type[_T]:
     """A decorator to add support for compiling the forward method of a class.
 
@@ -205,6 +207,9 @@ def support_torch_compile(
     This enforces constraints on the symbolic shapes without hardcoding
     specific values. It is needed for some models to avoid data dependent
     errors and maximize perf when unbacked shapes are used.
+
+    `preserve_precision_casts` keeps eager downcast/upcast rounding in
+    Inductor for this module, without changing neighboring modules.
     """
 
     def cls_decorator_helper(cls: type[_T]) -> type[_T]:
@@ -252,6 +257,7 @@ def support_torch_compile(
             enable_if,
             is_encoder,
             use_aot_compile,
+            preserve_precision_casts,
         )
 
     if cls is not None:
@@ -356,6 +362,7 @@ def _support_torch_compile(
     enable_if: Callable[[VllmConfig], bool] | None = None,
     is_encoder: bool = False,
     use_aot_compile: bool = True,
+    preserve_precision_casts: bool = False,
 ) -> type[_T]:
     """Internal implementation of support_torch_compile decorator."""
     if TorchCompileWithNoGuardsWrapper in cls.__bases__:
@@ -413,6 +420,7 @@ def _support_torch_compile(
         self.vllm_config = vllm_config
         self.compilation_config = self.vllm_config.compilation_config
         self._allow_aot_compile = use_aot_compile
+        self._preserve_precision_casts = preserve_precision_casts
         enable_compile = enable_if is None or enable_if(vllm_config)
         # for CompilationMode.STOCK_TORCH_COMPILE , the upper level model runner
         # will handle the compilation, so we don't need to do anything here.
@@ -579,6 +587,8 @@ def _support_torch_compile(
             factors: list[str] = aot_compile_hash_factors(self.vllm_config)
 
             factors.append(_model_hash_key(self.forward))
+            if self._preserve_precision_casts:
+                factors.append("preserve-precision-casts")
             hash_key = hashlib.sha256(str(factors).encode()).hexdigest()
             cache_dir = os.path.join(
                 envs.VLLM_CACHE_ROOT,

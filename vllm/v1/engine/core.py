@@ -244,7 +244,9 @@ class EngineCore:
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
-        if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
+        if (
+            kv_connector is not None or vllm_config.cache_config.enable_prefix_caching
+        ) and getattr(self.scheduler, "uses_request_block_hashes", True):
             caching_hash_fn = get_hash_fn_by_name(
                 vllm_config.cache_config.prefix_caching_hash_algo
             )
@@ -472,12 +474,20 @@ class EngineCore:
         cache_config.effective_attention_block_size = None
         cache_manager = getattr(self.scheduler, "kv_cache_manager", None)
         if cache_manager is None:
-            return
-        block_sizes = {
-            manager.block_size
-            for manager in cache_manager.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
-        }
+            kv_cache_config = getattr(self.scheduler, "kv_cache_config", None)
+            if kv_cache_config is None:
+                return
+            block_sizes = {
+                group.block_size
+                for group in kv_cache_config.kv_cache_groups
+                if group.manager_cls is FullAttentionManager
+            }
+        else:
+            block_sizes = {
+                manager.block_size
+                for manager in cache_manager.coordinator.single_type_managers
+                if isinstance(manager, FullAttentionManager)
+            }
         cache_config.effective_attention_block_size = (
             block_sizes.pop() if len(block_sizes) == 1 else None
         )
@@ -550,11 +560,19 @@ class EngineCore:
         if kv_cache_config is None:
             return []
 
-        kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
-        managers = kv_cache_manager.coordinator.single_type_managers
+        cache_manager = getattr(self.scheduler, "kv_cache_manager", None)
+        groups = kv_cache_config.kv_cache_groups
+        block_sizes = (
+            (
+                manager.block_size
+                for manager in cache_manager.coordinator.single_type_managers
+            )
+            if cache_manager is not None
+            else (group.block_size for group in groups)
+        )
         metadata: list[dict[str, int | str | None]] = []
-        for group_idx, (group, manager) in enumerate(
-            zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+        for group_idx, (group, block_size) in enumerate(
+            zip(groups, block_sizes, strict=True)
         ):
             metadata.append(
                 {
@@ -562,7 +580,7 @@ class EngineCore:
                     "kind": get_kv_cache_kind(
                         group.manager_config, group.distinct_specs
                     ).value,
-                    "block_size": manager.block_size,
+                    "block_size": block_size,
                     "sliding_window": getattr(
                         group.manager_config.params, "sliding_window", None
                     ),
@@ -1998,7 +2016,10 @@ class EngineCoreProc(EngineCore):
             req, request_wave = request
             if self._reject_add(req):
                 return
-            self.add_request(req, request_wave)
+            try:
+                self.add_request(req, request_wave)
+            except VLLMValidationError as error:
+                self._handle_request_validation_error(req, error)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2440,7 +2461,7 @@ class EngineCoreProc(EngineCore):
         self._send_error_outputs_to_client([request.request_id], request.client_index)
 
     def _handle_request_validation_error(
-        self, request: EngineCoreRequest, error: VLLMValidationError
+        self, request: EngineCoreRequest | Request, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
         self._send_finish_outputs_to_client(

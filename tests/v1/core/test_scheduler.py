@@ -57,10 +57,13 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.native import NativeScheduler
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -71,7 +74,9 @@ from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.stats import SchedulerIterationDetails
@@ -93,10 +98,398 @@ from .utils import (
     create_scheduler,
     mock_kv,
     new_kv_cache_group,
+    new_mamba_layer,
     new_sliding_window_layer,
 )
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.parametrize("model_layout", ["qwen", "deepseek"])
+def test_native_scheduler_preserves_hybrid_worker_plans(model_layout):
+    """Exact worker plans through prefill, partial verify, and slot reuse."""
+    pytest.importorskip("vllm._rust_scheduler", reason="Rust extension not built")
+    block_size = 64
+    reference_setup = create_scheduler(
+        max_num_seqs=4,
+        max_num_batched_tokens=128,
+        max_model_len=1024,
+        block_size=block_size,
+        num_speculative_tokens=4,
+        speculative_method="ngram_gpu",
+    )
+    config = reference_setup.vllm_config
+    attention = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=16, dtype=torch.float16
+    )
+    index = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.float16,
+        tokens_per_state=4,
+    )
+    ring = CircularBufferManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=16, dtype=torch.float16)
+    )
+    layers = {
+        "kv": FullAttentionManager.layer_config(attention),
+        "index": FullAttentionManager.layer_config(index),
+    }
+    groups = [KVCacheGroup.from_layers(layers), new_kv_cache_group(["ring"], ring)]
+    if model_layout == "qwen":
+        groups += [
+            new_kv_cache_group(
+                ["recurrent"],
+                new_mamba_layer(block_size=block_size, num_speculative_blocks=4),
+            ),
+            new_kv_cache_group(
+                ["ple"],
+                new_mamba_layer(block_size=block_size, num_speculative_blocks=0),
+            ),
+        ]
+    else:
+        window = SlidingWindowManager.layer_config(
+            attention, sliding_window=128, extra_retained_tokens=2, bounded_replay=True
+        )
+        groups.append(new_kv_cache_group(["swa"], window))
+
+    cache = KVCacheConfig(256, [], groups)
+    reference = Scheduler(
+        vllm_config=config,
+        kv_cache_config=cache,
+        structured_output_manager=StructuredOutputManager(config),
+        block_size=block_size,
+    )
+    native = NativeScheduler(
+        vllm_config=config,
+        kv_cache_config=cache,
+        structured_output_manager=StructuredOutputManager(config),
+        block_size=block_size,
+    )
+
+    def submit(id: str, length: int) -> None:
+        for scheduler in (reference, native):
+            (request,) = create_requests(
+                1, length, max_tokens=7, req_ids=[id], block_size=block_size
+            )
+            scheduler.add_request(request)
+
+    submit("0", 129)  # Leave one prompt token after the first 128-token chunk.
+    submit("1", 1)
+    submit("2", 255)
+    for step in range(24):
+        if step == 3:
+            for scheduler in (reference, native):
+                scheduler.finish_requests(["1"], RequestStatus.FINISHED_ABORTED)
+            submit("3", 65)
+        if step == 5:
+            for scheduler in (reference, native):
+                assert not scheduler.reset_prefix_cache()
+                assert scheduler.reset_prefix_cache(reset_running_requests=True)
+        expected = reference.schedule()
+        actual = native.schedule()
+        assert actual == expected
+        assert native.get_kv_cache_usage() == reference.get_kv_cache_usage()
+
+        # Worker output arrives in the reverse of scheduler order.
+        worker_order = list(reversed(expected.num_scheduled_tokens))
+        sampled = []
+        for id in worker_order:
+            drafts = expected.scheduled_spec_decode_tokens.get(id, [])
+            chunk = reference.requests[id].is_prefill_chunk
+            sampled.append([] if chunk else [5, 6][: 1 + len(drafts)])
+        expected_outputs = reference.update_from_output(
+            expected, ModelRunnerOutput(req_ids=worker_order, sampled_token_ids=sampled)
+        )
+        actual_outputs = native.update_from_output(
+            actual, ModelRunnerOutput(req_ids=worker_order, sampled_token_ids=sampled)
+        )
+        assert actual_outputs.keys() == expected_outputs.keys()
+        for client in actual_outputs:
+            assert actual_outputs[client].outputs == expected_outputs[client].outputs
+        # K=4, but only the first draft is accepted by the synthetic worker.
+        drafts = DraftTokenIds(worker_order, [[5, 7, 8, 9] for _ in worker_order])
+        native.update_draft_token_ids(drafts)
+        reference.update_draft_token_ids(drafts)
+    assert not reference.has_requests()
+    assert not native.has_requests()
+
+
+def test_native_deepseek_prefix_reuses_pages_without_sharing_the_replay_window():
+    """A local prefix hit shares compressed pages, but rebuilds the private SWA tail."""
+    pytest.importorskip("vllm._rust_scheduler", reason="Rust extension not built")
+    setup = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=16,
+        max_num_batched_tokens=512,
+        max_model_len=1024,
+    )
+    config = setup.vllm_config
+    cache = KVCacheConfig(
+        192,
+        [],
+        [
+            new_kv_cache_group(
+                ["compressed"],
+                FullAttentionManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=32,
+                        num_kv_heads=1,
+                        head_size=16,
+                        dtype=torch.float16,
+                        tokens_per_state=2,
+                    )
+                ),
+            ),
+            new_kv_cache_group(
+                ["index"],
+                AttentionSpec(
+                    block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16
+                ),
+            ),
+            new_kv_cache_group(
+                ["window"],
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16
+                    ),
+                    sliding_window=128,
+                    bounded_replay=True,
+                ),
+            ),
+            new_kv_cache_group(
+                ["ring"],
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=8, num_kv_heads=1, head_size=16, dtype=torch.float16
+                    )
+                ),
+            ),
+        ],
+        hash_block_size=16,
+    )
+    init_none_hash(sha256)
+    hash_request = get_request_block_hasher(16, sha256)
+
+    def forward(scheduler, id: str, salt: str | None = None, skip: bool = False):
+        request = Request(
+            id,
+            [7] * 337,
+            SamplingParams(max_tokens=1, skip_reading_prefix_cache=skip),
+            None,
+            cache_salt=salt,
+            block_hasher=hash_request if isinstance(scheduler, Scheduler) else None,
+        )
+        scheduler.add_request(request)
+        step = scheduler.schedule()
+        (row,) = step.scheduled_new_reqs
+        result = scheduler.update_from_output(
+            step, ModelRunnerOutput(req_ids=[id], sampled_token_ids=[[5]])
+        )[0].outputs[0]
+        assert (
+            result.new_token_ids == [5] and result.finish_reason == FinishReason.LENGTH
+        )
+        return step, row, result.prefill_stats
+
+    for scheduler_cls in (Scheduler, NativeScheduler):
+        scheduler = scheduler_cls(
+            vllm_config=config,
+            kv_cache_config=cache,
+            structured_output_manager=StructuredOutputManager(config),
+            block_size=32,
+            hash_block_size=16,
+        )
+
+        cold, source, stats = forward(scheduler, "cold")
+        assert cold.total_num_scheduled_tokens == 337
+        assert stats.num_cache_creation_tokens == 320
+        warm, target, stats = forward(scheduler, "warm")
+        assert warm.total_num_scheduled_tokens == 145
+        assert target.replay_start == target.num_computed_tokens == 192
+        assert stats.num_local_cached_tokens == 320
+        assert stats.num_cache_creation_tokens == 0
+        assert target.block_ids[0][:10] == source.block_ids[0][:10]
+        assert target.block_ids[1][:20] == source.block_ids[1][:20]
+        assert target.block_ids[2][:12] == [0] * 12
+        assert all(target.block_ids[2][12:])
+        isolated, target, _ = forward(scheduler, "isolated", salt="other-tenant")
+        assert isolated.total_num_scheduled_tokens == 337 and not target.replay_start
+        skipped, target, _ = forward(scheduler, "skip", skip=True)
+        assert skipped.total_num_scheduled_tokens == 337 and not target.replay_start
+        assert scheduler.reset_prefix_cache()
+        reset, target, _ = forward(scheduler, "after-reset")
+        assert reset.total_num_scheduled_tokens == 337 and not target.replay_start
+
+
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, NativeScheduler])
+@pytest.mark.parametrize("layout", ["qwen", "deepseek"])
+@pytest.mark.parametrize("outcome", ["receive", "mixed", "abort", "fail", "recompute"])
+def test_native_push_transfers_hold_pages_until_worker_fences(
+    scheduler_cls, layout, outcome
+):
+    """P and D transfer the same logical tail and hold it through the worker fence."""
+    if scheduler_cls is NativeScheduler:
+        pytest.importorskip("vllm._rust_scheduler", reason="Rust extension not built")
+    setup = create_scheduler(
+        block_size=16,
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        max_model_len=512,
+        num_speculative_tokens=4,
+        speculative_method="ngram_gpu",
+    )
+    config = setup.vllm_config
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    attention = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=16, dtype=torch.float16
+    )
+    groups = [
+        new_kv_cache_group(["attention"], attention),
+        new_kv_cache_group(
+            ["ring"],
+            CircularBufferManager.layer_config(
+                dataclasses.replace(attention, block_size=8)
+            ),
+        ),
+    ]
+    if layout == "qwen":
+        prompt_len = 33
+        groups.append(
+            new_kv_cache_group(
+                ["gdn"], new_mamba_layer(block_size=16, num_speculative_blocks=4)
+            )
+        )
+    else:
+        prompt_len = 177
+        groups.append(
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    attention, sliding_window=128, bounded_replay=True
+                ),
+            )
+        )
+    cache = KVCacheConfig(64, [], groups, hash_block_size=16)
+
+    def scheduler(role: str, engine_id: str) -> Scheduler | NativeScheduler:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_role=role,
+            kv_connector="NixlPushConnector",
+            engine_id=engine_id,
+            kv_buffer_device="cuda",
+            kv_load_failure_policy="recompute" if outcome == "recompute" else "fail",
+        )
+        return scheduler_cls(config, cache, StructuredOutputManager(config), 16)
+
+    prefill = scheduler("kv_producer", "prefill")
+    producer_req = Request(
+        "producer", [0] * prompt_len, SamplingParams(max_tokens=1), None
+    )
+    producer_req.kv_transfer_params = {"do_remote_decode": True}
+    prefill.add_request(producer_req)
+    plan = prefill.schedule()
+    imported = prompt_len - 1
+    assert plan.total_num_scheduled_tokens == imported
+    response = prefill.update_from_output(
+        plan, ModelRunnerOutput(req_ids=["producer"], sampled_token_ids=[[5]])
+    )[0].outputs[0]
+    params = response.kv_transfer_params
+    assert params["remote_num_tokens"] == imported
+    assert params["remote_prefill_cached_tokens"] == 0
+    sent = params["remote_block_ids"]
+    assert prefill.get_kv_cache_usage() > 0
+    offer = prefill.schedule()
+    assert offer.total_num_scheduled_tokens == 0
+    assert offer.kv_connector_metadata.push_finished_blocks == {"producer": sent}
+    assert prefill.has_requests()
+    prefill.update_from_output(
+        offer,
+        ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_sending={"producer"}),
+        ),
+    )
+    assert prefill.get_kv_cache_usage() == 0.0
+    assert not prefill.has_requests()
+
+    decode = scheduler("kv_consumer", "decode")
+    remote = Request("consumer", [0] * prompt_len, SamplingParams(max_tokens=2), None)
+    # Push proxy builds only the producer coordinates; it does not get
+    # source tables or remote token counts from the prefill response.
+    remote.kv_transfer_params = {
+        key: params[key]
+        for key in (
+            "do_remote_prefill",
+            "remote_request_id",
+            "remote_engine_id",
+            "remote_host",
+            "remote_port",
+            "tp_size",
+        )
+    }
+    decode.add_request(remote)
+    registration = decode.schedule()
+    assert registration.total_num_scheduled_tokens == 0
+    blocks = registration.kv_connector_metadata.push_registrations["consumer"][
+        "local_block_ids"
+    ]
+    assert len(sent) == len(blocks) == 3
+    assert [len(group) for group in blocks] == [
+        imported // 16,
+        1,
+        1 if layout == "qwen" else 8,
+    ]
+    assert [len([block for block in group if block]) for group in sent] == [
+        len(group) for group in blocks
+    ]
+    held = decode.get_kv_cache_usage()
+    assert held > 0 and decode.schedule().total_num_scheduled_tokens == 0
+
+    if outcome == "mixed":
+        (local,) = create_requests(1, 257, max_tokens=2, req_ids=["local"])
+        decode.add_request(local)
+        registration = decode.schedule()
+        assert registration.num_scheduled_tokens == {"local": 256}
+    elif outcome == "abort":
+        decode.finish_requests("consumer", RequestStatus.FINISHED_ABORTED)
+        assert decode.schedule().finished_req_ids == {"consumer"}
+        assert decode.has_requests()
+        assert decode.get_kv_cache_usage() == held
+    failed = outcome in ("fail", "recompute")
+    result = decode.update_from_output(
+        registration,
+        ModelRunnerOutput(
+            req_ids=["local"] if outcome == "mixed" else [],
+            sampled_token_ids=[[]] if outcome == "mixed" else [],
+            kv_connector_output=KVConnectorOutput(
+                finished_recving={"consumer"},
+                failed_recving={"consumer"} if failed else set(),
+            ),
+        ),
+    )
+    step = decode.schedule()
+    if outcome in ("receive", "mixed"):
+        row = step.scheduled_new_reqs[0]
+        assert row.num_computed_tokens == imported and row.replay_start == 0
+        assert row.block_ids[0][: imported // 16] == blocks[0]
+        assert row.block_ids[1] == blocks[1]
+        boundary = imported // 16 - len(blocks[2])
+        assert row.block_ids[2][:boundary] == [0] * boundary
+        assert row.block_ids[2][boundary : imported // 16] == blocks[2]
+        if outcome == "mixed":
+            assert step.num_scheduled_tokens == {"local": 1, "consumer": 1}
+            assert not step.scheduled_spec_decode_tokens
+        else:
+            assert step.scheduled_spec_decode_tokens["consumer"] == [-1] * 4
+    elif outcome == "recompute":
+        assert step.scheduled_new_reqs[0].num_computed_tokens == 0
+        assert step.total_num_scheduled_tokens == prompt_len
+    else:
+        assert step.total_num_scheduled_tokens == 0
+        assert decode.get_kv_cache_usage() == 0.0 and not decode.has_requests()
+        if failed:
+            assert result[0].outputs[0].finish_reason == FinishReason.ERROR
 
 
 @pytest.mark.parametrize(

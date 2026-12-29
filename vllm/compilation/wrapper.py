@@ -101,6 +101,7 @@ class TorchCompileWithNoGuardsWrapper:
         return callable_fn(*args, **kwargs)
 
     _allow_aot_compile: bool = True
+    _preserve_precision_casts: bool = False
 
     def __init__(
         self,
@@ -125,11 +126,14 @@ class TorchCompileWithNoGuardsWrapper:
             prefix=compile_prefix,
             is_encoder=is_encoder,
             use_aot_compile=self._allow_aot_compile,
+            preserve_precision_casts=self._preserve_precision_casts,
         )
         options = {}
 
         if isinstance(backend, str) and backend == "inductor":
-            options = vllm_config.compilation_config.inductor_compile_config
+            options = vllm_config.compilation_config.inductor_compile_config.copy()
+            if self._preserve_precision_casts:
+                options["emulate_precision_casts"] = True
 
         self.first_compile = True
         self.evaluate_guards = (

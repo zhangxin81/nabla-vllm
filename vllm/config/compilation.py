@@ -641,6 +641,13 @@ class CompilationConfig:
     if the encoder is compilable. Disabled by default until more models are
     supported/tested to work."""
 
+    compile_model_regions: bool = False
+    """Compile opt-in pure tensor regions in models that provide them.
+
+    Works with `VLLM_COMPILE` or breakable CUDA graphs. Attention, KV writes,
+    and communication stay outside these regions.
+    """
+
     # Vision encoder CUDA graph
     cudagraph_mm_encoder: bool = False
     """Enable CUDA graph capture for multimodal encoder (ViT).
@@ -1268,6 +1275,7 @@ class CompilationConfig:
         prefix: str = "",
         is_encoder: bool = False,
         use_aot_compile: bool = True,
+        preserve_precision_casts: bool = False,
     ) -> str | Callable:
         """Initialize the backend for the compilation config from a vllm config.
 
@@ -1277,6 +1285,7 @@ class CompilationConfig:
             is_encoder: Whether this module is used in an encoder (as
                 opposed to a text backbone).
             use_aot_compile: Whether the module permits AOT and direct artifacts.
+            preserve_precision_casts: Keep eager low-precision rounding.
 
         Returns:
             The backend for the compilation config.
@@ -1313,6 +1322,7 @@ class CompilationConfig:
             prefix=prefix,
             is_encoder=is_encoder,
             use_aot_compile=use_aot_compile,
+            preserve_precision_casts=preserve_precision_casts,
         )
 
     def post_init_cudagraph_sizes(self) -> None:

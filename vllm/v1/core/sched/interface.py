@@ -36,6 +36,9 @@ class PauseState(enum.IntEnum):
 
 
 class SchedulerInterface(ABC):
+    # Whether the scheduler or its connector consumes Request.block_hashes.
+    uses_request_block_hashes: bool = True
+
     @abstractmethod
     def __init__(
         self,

@@ -24,6 +24,7 @@ steps:
     - vllm/kernels/
     - vllm/logger.py
     - vllm/model_executor/
+    - vllm/models/common/ops/compiled_regions.py
     - vllm/multimodal/
     - vllm/platforms/
     - vllm/plugins/

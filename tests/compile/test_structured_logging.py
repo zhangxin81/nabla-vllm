@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from unittest.mock import patch
 
 import pytest
@@ -8,6 +9,7 @@ import torch
 from torch import nn
 
 import tests.compile.silly_attention  # noqa
+from vllm.compilation.backends import CompilerManager
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import (
@@ -16,6 +18,7 @@ from vllm.config.compilation import (
     CUDAGraphMode,
 )
 from vllm.config.scheduler import SchedulerConfig
+from vllm.config.utils import Range
 from vllm.forward_context import set_forward_context
 from vllm.platforms import current_platform
 
@@ -56,10 +59,16 @@ class TraceStructuredCapture:
     def __call__(self, event_type: str, metadata_fn=None, payload_fn=None, **kwargs):
         """Capture a trace_structured call."""
         metadata = metadata_fn() if metadata_fn else {}
+        payload = (
+            json.loads(payload_fn())
+            if payload_fn and metadata.get("encoding") == "json"
+            else None
+        )
         self.calls.append(
             {
                 "event_type": event_type,
                 "metadata": metadata,
+                "payload": payload,
             }
         )
 
@@ -80,6 +89,32 @@ class TraceStructuredCapture:
         ]
 
 
+def test_vllm_compile_result_reports_backend_and_range(tmp_path):
+    """A backend invocation records its range and returns a usable graph."""
+    capture = TraceStructuredCapture()
+    config = CompilationConfig(backend="eager")
+    manager = CompilerManager(config, use_aot_compile=False)
+    manager.initialize_cache(str(tmp_path), prefix="decoder")
+    graph = torch.fx.symbolic_trace(nn.ReLU())
+    inputs = [torch.tensor([-1, 0, 2])]
+
+    with patch("vllm.compilation.backends.trace_structured", capture):
+        compiled = manager.compile(graph, inputs, {}, config, Range(3, 3))
+    torch.testing.assert_close(compiled(*inputs), torch.tensor([0, 0, 2]))
+
+    (result,) = capture.get("artifact", "vllm_piecewise_compile_result")
+    payload = result["payload"]
+    assert payload.pop("duration_ms") >= 0
+    assert payload == {
+        "prefix": "decoder",
+        "backend": "eager",
+        "piecewise_index": 0,
+        "compile_range_start": 3,
+        "compile_range_end": 3,
+        "source": "backend",
+    }
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_vllm_structured_logging_artifacts(use_fresh_inductor_cache):
     """Test that all expected vLLM artifacts are logged during compilation."""
@@ -91,7 +126,8 @@ def test_vllm_structured_logging_artifacts(use_fresh_inductor_cache):
         compilation_config=CompilationConfig(
             mode=CompilationMode.VLLM_COMPILE,
             cudagraph_mode=CUDAGraphMode.PIECEWISE,
-            compile_sizes=[8],
+            compile_sizes=[4, 8],
+            cudagraph_capture_sizes=[4],
             splitting_ops=["silly::attention"],
         ),
         scheduler_config=SchedulerConfig(
@@ -121,11 +157,37 @@ def test_vllm_structured_logging_artifacts(use_fresh_inductor_cache):
         f"got {len(vllm_piecewise_split_graph)}"
     )
     compile_start_artifacts = capture.get("artifact", "vllm_piecewise_compile_start")
-    assert len(compile_start_artifacts) == 4, (
-        "Expected 4 vllm_piecewise_compile_start "
-        "(2 subgraphs x 2 ranges each: dynamic + compile size), "
+    assert len(compile_start_artifacts) == 6, (
+        "Expected 6 vllm_piecewise_compile_start "
+        "(2 subgraphs x 3 ranges each: dynamic + two compile sizes), "
         f"got {len(compile_start_artifacts)}"
     )
+    single_sizes = [
+        event["payload"]
+        for event in compile_start_artifacts
+        if event["payload"]["is_single_size"]
+    ]
+    assert sorted(
+        (event["compile_range_start"], event["is_cudagraph_capture_size"])
+        for event in single_sizes
+    ) == [(4, True), (4, True), (8, False), (8, False)]
+
+    def range_keys(events):
+        return [
+            tuple(
+                event["payload"][key]
+                for key in (
+                    "prefix",
+                    "piecewise_index",
+                    "compile_range_start",
+                    "compile_range_end",
+                )
+            )
+            for event in events
+        ]
+
+    compile_results = capture.get("artifact", "vllm_piecewise_compile_result")
+    assert range_keys(compile_results) == range_keys(compile_start_artifacts)
     submod_dumps = capture.get("graph_dump", r"vllm_submod_.*")
     assert len(submod_dumps) == 2, (
         "Expected 2 submods (one before attention, one after attention), "

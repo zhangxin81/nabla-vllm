@@ -1,0 +1,17 @@
+[package]
+name = "vllm-engine-scheduler"
+description = "Nabla's native scheduler and model cache state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_rust_scheduler"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { workspace = true, optional = true }
+sha2.workspace = true

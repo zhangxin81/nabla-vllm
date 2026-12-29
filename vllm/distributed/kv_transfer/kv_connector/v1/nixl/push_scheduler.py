@@ -162,13 +162,18 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             # registration to stage.
             return
 
+        self.stage_receive(request, blocks.get_unhashed_block_ids_all_groups())
+
+    def stage_receive(self, request: Request, local_block_ids: BlockIds) -> None:
+        """Publish the destination table reserved by the owning scheduler."""
+        params = request.kv_transfer_params
+        assert params is not None
         # First-pass D path: stash registration data the worker will
         # ship to P on the next ``build_connector_meta`` cycle.
         logger.debug(
             "KV PUSH mode: D node storing registration for request %s",
             request.request_id,
         )
-        local_block_ids: BlockIds = blocks.get_unhashed_block_ids_all_groups()
         local_block_ids = self.get_exchange_clipped_blocks(local_block_ids)
 
         # ``remote_*`` fields are P's coordinates (from D's perspective).

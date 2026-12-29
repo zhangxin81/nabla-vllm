@@ -78,6 +78,25 @@ Open it to see the logs. It'll look something like the following:
 
 ![tlparse example](../assets/design/debug_vllm_compile/tlparse_inductor.png)
 
+### Identify which piecewise artifacts were reused
+
+In a `TORCH_TRACE` capture, `vllm_piecewise_compile_result` reports the model
+prefix, subgraph index, token-count range, backend and duration in milliseconds.
+Match the prefix, index and range to `vllm_piecewise_compile_start`.
+
+- `backend` means the compiler adaptor returned the callable. It may have used
+  its own cache.
+- `artifact_cache` means the compiler manager loaded the saved subgraph
+  artifact directly.
+- `in_process_cache` means the compiler manager reused an equivalent callable
+  within the current process.
+
+The duration measures that subgraph and range through the compiler manager.
+For a whole-model AOT bundle, use the `Directly load AOT compilation` startup
+log. `is_cudagraph_capture_size` on the start event identifies an exact compile
+size configured for CUDA Graph capture. Check CUDA Graph capture and replay
+separately to see which graphs were used.
+
 ## Turn off vLLM-torch.compile integration
 
 Pass `--enforce-eager` to turn off the vLLM-torch.compile integration and run entirely

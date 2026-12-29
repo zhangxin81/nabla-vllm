@@ -25,6 +25,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
+from vllm.models.common.ops.compiled_regions import PLEResidual, compile_region
 from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -151,6 +152,11 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         nn.init.zeros_(self.conv1d.weight)
         self.conv1d.weight._no_reinit = True
         self.kv_cache = (torch.tensor([]),)
+        self._compiled_residual = (
+            compile_region(vllm_config, "qwen_ple_residual", PLEResidual)
+            if self.use_sequence_parallel
+            else None
+        )
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -476,7 +482,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             # Metadata may omit padding tokens or all tokens during profiling.
             conv_output = torch.zeros_like(conv_input)
             self._short_conv(conv_input, conv_output, outer_residual=None)
-            gated_output.add_(sp_shard(conv_output))
+            local_conv = sp_shard(conv_output)
+            if self._compiled_residual is not None:
+                return self._compiled_residual(gated_output, local_conv, hidden_states)
+            gated_output.add_(local_conv)
             gated_output.add_(hidden_states)
         else:
             self._short_conv(conv_input, gated_output, hidden_states)

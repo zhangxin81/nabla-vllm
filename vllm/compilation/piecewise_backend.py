@@ -5,6 +5,7 @@ import dataclasses
 import io
 import json
 import pickle
+from bisect import bisect_left
 from collections.abc import Callable
 from pickle import Pickler
 from typing import Any
@@ -182,6 +183,16 @@ class PiecewiseBackend:
                 compile_range=range,
             )
 
+        self._exact_entries = {
+            interval.start: entry
+            for interval, entry in self.range_entries.items()
+            if interval.is_single_size()
+        }
+        self._interval_entries = tuple(
+            self.range_entries[interval] for interval in self.compile_ranges
+        )
+        self._interval_ends = tuple(interval.end for interval in self.compile_ranges)
+
         # Track whether we've logged the graph for this subgraph (only log once)
         self._graph_logged = False
 
@@ -279,7 +290,10 @@ class PiecewiseBackend:
     def _log_compile_start(self, compile_range: Range):
         """Log compilation event for TORCH_TRACE/tlparse."""
         is_cudagraph_size = (
-            self.compile_sizes is not None and compile_range.start in self.compile_sizes
+            compile_range.is_single_size()
+            and bool(self.compilation_config.cudagraph_mode)
+            and compile_range.start
+            in (self.compilation_config.cudagraph_capture_sizes or ())
         )
         subgraph_index = self.piecewise_compile_index
         submod_name = self.submod_name
@@ -291,6 +305,7 @@ class PiecewiseBackend:
             },
             payload_fn=lambda: json.dumps(
                 {
+                    "prefix": self.vllm_backend.prefix,
                     "piecewise_index": subgraph_index,
                     "submod_name": submod_name,
                     "total_piecewise_compiles": self.total_piecewise_compiles,
@@ -340,18 +355,14 @@ class PiecewiseBackend:
             range_entry.compiled = True
 
     def _find_range_for_shape(self, runtime_shape: int) -> RangeEntry | None:
-        # First we try to find the range entry for the concrete compile size
-        # If not found, we search for the range entry
-        # that contains the runtime shape.
-        if self.compile_sizes is None:
-            return None
-
-        if runtime_shape in self.compile_sizes:
-            return self.range_entries[Range(start=runtime_shape, end=runtime_shape)]
-        else:
-            for range in self.compile_ranges:
-                if runtime_shape in range:
-                    return self.range_entries[range]
+        if (entry := self._exact_entries.get(runtime_shape)) is not None:
+            return entry
+        # The intervals are contiguous, ordered and bounded by their end sizes.
+        i = bisect_left(self._interval_ends, runtime_shape)
+        if i < len(self._interval_entries):
+            entry = self._interval_entries[i]
+            if runtime_shape >= entry.compile_range.start:
+                return entry
         return None
 
     def __call__(self, *args: Any) -> Any:

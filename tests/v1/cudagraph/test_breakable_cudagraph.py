@@ -197,6 +197,84 @@ def test_decorator_breaks_when_enabled_after_decoration(
     assert len(capture.eager) == 1
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA Inductor required")
+@torch.inference_mode()
+def test_compiled_model_region_replays_in_breakable_graph(cuda_capture_stream):
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.compilation.counter import compilation_counter
+    from vllm.config import CompilationConfig, CompilationMode, VllmConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.models.common.ops.compiled_regions import PLEResidual, compile_region
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(compile_model_regions=True)
+    )
+    assert config.compilation_config.mode == CompilationMode.NONE
+    region = compile_region(config, "qwen_ple_residual", PLEResidual)
+    assert region is not None
+    x = torch.ones((8, 2560), dtype=torch.bfloat16, device="cuda")
+    conv = torch.full_like(x, 2**-8)
+    residual = torch.full_like(x, 2**-8)
+
+    with set_forward_context({}, config):
+        torch.testing.assert_close(
+            region(x, conv, residual), (x + conv) + residual, rtol=0, atol=0
+        )
+        capture = BreakableCUDAGraphCapture()
+        with compilation_counter.expect(num_backend_compilations=0), capture:
+            result = region(x, conv, residual)
+
+        conv.fill_(2**-7)
+        capture.replay()
+        torch.testing.assert_close(result, (x + conv) + residual, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA Inductor required")
+@torch.inference_mode()
+def test_compiled_model_region_replays_against_deepseek_cuda_norm(cuda_capture_stream):
+    from vllm import ir
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.compilation.counter import compilation_counter
+    from vllm.config import CompilationConfig, KernelConfig, VllmConfig
+    from vllm.config.kernel import IrOpPriorityConfig
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+    from vllm.models.common.ops.compiled_regions import compile_collapse_norm
+
+    config = VllmConfig(
+        compilation_config=CompilationConfig(compile_model_regions=True),
+        kernel_config=KernelConfig(
+            ir_op_priority=IrOpPriorityConfig(rms_norm=["vllm_c", "native"])
+        ),
+    )
+    streams = torch.zeros((8, 4, 4096), dtype=torch.bfloat16, device="cuda")
+    streams[:, 0, ::2] = 1
+    streams[:, 0, 1::2] = 0.5
+    streams[:, 1] = -streams[:, 0]
+    mix = torch.zeros((8, 4), device="cuda")
+    mix[:, 0] = 1
+    weight = torch.full_like(streams[0, 0], 0.7578125)
+    eps = 1e-6
+    with (
+        config.kernel_config.ir_op_priority.set_priority(),
+        set_forward_context({}, config),
+    ):
+        region = compile_collapse_norm(config, weight, eps)
+        assert region is not None and not region.round_before_weight
+        expected = ir.ops.rms_norm(hc_collapse_triton(streams, mix), weight, eps)
+        torch.testing.assert_close(
+            region(streams, mix, weight, eps), expected, rtol=0, atol=0
+        )
+
+        capture = BreakableCUDAGraphCapture()
+        with compilation_counter.expect(num_backend_compilations=0), capture:
+            result = region(streams, mix, weight, eps)
+        mix[:, 0] = 0
+        mix[:, 1] = 1
+        capture.replay()
+        torch.testing.assert_close(result, -expected, rtol=0, atol=0)
+
+
 def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream):
     """The PCP cache-input gather depends on each step's decode/prefill split,
     so it replays eagerly with that step's metadata, filling fixed-size buffers

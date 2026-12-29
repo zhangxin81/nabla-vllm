@@ -53,10 +53,39 @@ input/output shape. The selected points are shared across arms.
   --model qwen --arm nabla_initial_ipc --round 2
 ```
 
+For a matched A/B, set `workloads` under the model to repeat the same
+points in every round instead of selecting saturation points from round 1:
+
+```json
+"workloads": [
+  {"input_tokens": 1024, "output_tokens": 256, "concurrency": [1, 8, 32]},
+  {"input_tokens": 8192, "output_tokens": 128, "concurrency": [8]}
+]
+```
+
 `--dry-run` prints commands without sending requests or writing results.
 Each measured case uses one warmup, `max(8, 2 * concurrency)` requests,
-greedy sampling, ignore-EOS and fixed length/seed parameters. Report actual
-request lengths, completion counts, token throughput, TTFT, TPOT, ITL and
-end-to-end latency. Low-sample p95/p99 values describe these runs and do not
-estimate production SLAs. Shared-prefix workloads are separate from this
-matrix and must report cache-hit metrics and the actual reusable boundary.
+greedy sampling, ignore-EOS and fixed length/seed parameters. A case with
+shorter output than requested is incomplete even when every request
+returned HTTP 200. Report actual request lengths, completion counts, token
+throughput, TTFT, TPOT, ITL and end-to-end latency. Low-sample p95/p99
+values describe these runs rather than production SLAs. Measure shared-prefix
+workloads separately and report cache-hit metrics and the reusable boundary.
+
+## Check token IDs before timing
+
+Add `greedy_cases` under each model in the experiment manifest. Use the same
+cases in every arm. `prompt` may be text or a list of exact token IDs.
+
+```json
+"greedy_cases": {
+  "short": {"prompt": "Explain how a cache works in one sentence.", "max_tokens": 32}
+}
+```
+
+Run `--greedy-only` on the baseline first, then on each candidate. Use
+`--reference-arm` to name the baseline if it is not `upstream_nixl`. The check
+sends singleton requests through `/v1/completions` and compares actual output
+token IDs against the baseline's first round. A missing token, another finish
+reason, or a first differing token fails the check. Use separate load tests to
+measure streaming latency and throughput.

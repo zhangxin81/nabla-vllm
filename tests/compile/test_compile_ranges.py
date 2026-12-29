@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from functools import partial
 from typing import Any
 
 import pytest
@@ -9,26 +10,99 @@ from torch import nn
 
 # This import automatically registers `torch.ops.silly.attention`
 import tests.compile.silly_attention  # noqa
+from vllm.compilation.backends import VllmBackend
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import support_torch_compile
 from vllm.compilation.passes.inductor_pass import (
     InductorPass,
     get_pass_context,
 )
+from vllm.compilation.piecewise_backend import PiecewiseBackend
 from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.compilation import CompilationConfig, CompilationMode
+from vllm.config.compilation import (
+    CompilationConfig,
+    CompilationMode,
+    CUDAGraphMode,
+    PassConfig,
+)
 from vllm.config.scheduler import SchedulerConfig
 from vllm.config.utils import Range
 from vllm.forward_context import set_forward_context
+from vllm.models.common.ops.compiled_regions import (
+    CollapseRMSNorm,
+    PLEResidual,
+    compile_region,
+)
 from vllm.platforms import current_platform
 
 BATCH_SIZE = 64
 MLP_SIZE = 128
 
 DEVICE_TYPE = current_platform.device_type
+
+
+@pytest.mark.parametrize("breakable", [False, True], ids=["compile", "breakable"])
+@torch.inference_mode()
+def test_model_tensor_regions_preserve_bf16_rounding(
+    disable_vllm_compile_cache, monkeypatch, breakable
+):
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", str(int(breakable)))
+    config = VllmConfig(
+        compilation_config=CompilationConfig(
+            mode=CompilationMode.VLLM_COMPILE,
+            backend="inductor",
+            cudagraph_mode=CUDAGraphMode.NONE,
+            compile_model_regions=True,
+            pass_config=PassConfig(fuse_norm_quant=False, fuse_act_quant=False),
+        )
+    )
+    model_mode = CompilationMode.NONE if breakable else CompilationMode.VLLM_COMPILE
+    assert config.compilation_config.mode == model_mode
+    assert config.compilation_config.use_breakable_cudagraph == breakable
+    generator = torch.Generator(device="cpu").manual_seed(31)
+    with (
+        torch.device("cpu"),
+        set_current_vllm_config(config),
+        set_forward_context({}, config),
+    ):
+        residual = compile_region(config, "qwen_ple_residual", PLEResidual)
+        # The CUDA eager baseline uses vllm_c when breakable graphs own capture.
+        collapse = compile_region(
+            config,
+            "deepseek_v41_collapse_norm",
+            CollapseRMSNorm,
+            round_before_weight=not breakable,
+        )
+        assert residual is not None and collapse is not None
+        for size in (5, 1, 12):
+            gated, conv, skip = (
+                torch.randn(size, 128, generator=generator).bfloat16() for _ in range(3)
+            )
+            torch.testing.assert_close(
+                residual(gated, conv, skip), (gated + conv) + skip, rtol=0, atol=0
+            )
+            streams = torch.randn(size, 4, 128, generator=generator).bfloat16()
+            mix = torch.randn(size, 4, generator=generator)
+            weight = torch.randn(128, generator=generator).bfloat16()
+            eps = 1e-6
+            merged = (streams.float() * mix.unsqueeze(-1)).sum(1).bfloat16()
+            normalized = merged.float() * torch.rsqrt(
+                merged.float().square().mean(dim=-1, keepdim=True) + eps
+            )
+            if not breakable:
+                normalized = normalized.bfloat16()
+            torch.testing.assert_close(
+                collapse(streams, mix, weight, eps),
+                (normalized * weight).bfloat16(),
+                rtol=0,
+                atol=0,
+            )
+        assert residual.compiled and collapse.compiled
+    assert config.compilation_config.mode == model_mode
+    assert config.compilation_config.use_breakable_cudagraph == breakable
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -138,6 +212,51 @@ def test_compile_config_get_compile_ranges():
         Range(start=9, end=32),
         Range(start=33, end=8192),
     ]
+
+
+@pytest.mark.parametrize("compile_sizes", [[], [4, 16]])
+def test_loaded_artifact_dispatch_prefers_exact_sizes(compile_sizes):
+    """A loaded exact specialization wins over the containing interval."""
+    config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            max_model_len=64,
+            is_encoder_decoder=False,
+        ),
+        compilation_config=CompilationConfig(
+            backend="eager",
+            compile_sizes=compile_sizes,
+            compile_ranges_endpoints=[8, 32],
+        ),
+    )
+
+    def artifact(_rows, tensor, bias):
+        return tensor + bias
+
+    ranges = config.compilation_config.get_compile_ranges()
+    artifacts = {
+        str(interval): partial(artifact, bias=interval.start) for interval in ranges
+    }
+    for size in compile_sizes:
+        artifacts[str(Range(size, size))] = partial(artifact, bias=100 + size)
+    run = PiecewiseBackend(
+        graph=None,
+        vllm_config=config,
+        piecewise_compile_index=0,
+        total_piecewise_compiles=1,
+        sym_shape_indices=[0],
+        vllm_backend=VllmBackend(config, use_aot_compile=False),
+        returns_tuple=False,
+        compiled_runnables=artifacts,
+    )
+    for size, bias in [(1, 1), (4, 1), (8, 1), (9, 9), (16, 9), (32, 9), (33, 33)]:
+        fill = 100 + size if size in compile_sizes else bias
+        torch.testing.assert_close(
+            run(size, torch.zeros(size)), torch.full((size,), float(fill))
+        )
+    with pytest.raises(AssertionError, match="out of considered ranges"):
+        run(65, torch.zeros(65))
 
 
 def test_compile_ranges_idempotent():

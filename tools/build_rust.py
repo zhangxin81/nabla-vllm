@@ -55,15 +55,15 @@ def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
             binding=Binding.Exec,
             optional=optional,
         ),
-        # Example PyO3 module (the removed tool-parser bridge):
-        # RustExtension(
-        #     target="vllm._rust_tool_parser",
-        #     path="rust/src/parser/python/Cargo.toml",
-        #     features=["pyo3/abi3-py38"],
-        #     binding=Binding.PyO3,
-        #     optional=optional,
-        #     py_limited_api=True,
-        # ),
+        RustExtension(
+            target="vllm._rust_scheduler",
+            path="rust/src/engine-scheduler/Cargo.toml",
+            args=["--config", 'profile.release.panic="unwind"'],
+            features=["python"],
+            binding=Binding.PyO3,
+            optional=optional,
+            py_limited_api=True,
+        ),
     ]
 
 
@@ -80,20 +80,26 @@ def rust_py_extension_module_names() -> list[str]:
     return module_names
 
 
-def build_binary(build_rust_args: list[str]) -> None:
+def build_artifacts(build_rust_args: list[str]) -> None:
     os.chdir(ROOT_DIR)
     (ROOT_DIR / "vllm").mkdir(exist_ok=True)
+    extensions = rust_extensions()
+    if "--scheduler-only" in build_rust_args:
+        build_rust_args.remove("--scheduler-only")
+        extensions = [
+            ext for ext in extensions if "vllm._rust_scheduler" in ext.target.values()
+        ]
     setup(
         name="vllm-rust-frontend-build",
         packages=[],
-        rust_extensions=rust_extensions(optional=False),
+        rust_extensions=extensions,
         script_args=["build_rust", "--quiet", "--inplace", *build_rust_args],
     )
 
 
 def main() -> None:
     prepare_build_environment()
-    build_binary(sys.argv[1:])
+    build_artifacts(sys.argv[1:])
 
 
 if __name__ == "__main__":
